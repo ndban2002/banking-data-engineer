@@ -235,6 +235,96 @@ class GoldRollupRuntimeTests(unittest.TestCase):
         self.assertEqual(set(self.platform_rows()), {DAY_3})
         self.assertEqual(set(self.monthly_rows()), {(FEB, MERCHANT_B)})
 
+    def test_composite_date_range_lineage_succeeds_and_mixed_day_blocks(self):
+        from pyspark.sql import functions as F
+
+        initial = self.write_daily([
+            merchant_day(DAY_1, MERCHANT_A, payments=1, payment_amount=100),
+            merchant_day(DAY_2, MERCHANT_B, payments=1, payment_amount=200),
+        ])
+        daily.write_run(self.spark, self.ledger, initial)
+
+        # Replace DAY_2 with a newer input_id to form a valid composite snapshot.
+        self.completed_at += timedelta(seconds=1)
+        new_lineage = {f"lakehouse.silver_fixture.{name}": int(self.completed_at.timestamp()) + index
+                       for index, (name, _) in enumerate(daily.TABLES.values())}
+        new_input = daily.input_id(new_lineage)
+        schema = ", ".join(["business_date DATE", "merchant_id STRING"]
+                           + [f"{name} LONG" for name in daily.COUNTS]
+                           + [f"{name} DECIMAL(38,0)" for name in daily.AMOUNTS])
+        slice_rows = [merchant_day(DAY_2, MERCHANT_B, payments=2, payment_amount=350)]
+        slice_frame = (self.spark.createDataFrame(slice_rows, schema)
+                       .withColumn("_input_id", F.lit(new_input))
+                       .withColumn("_source_snapshots", F.lit(json.dumps(new_lineage, sort_keys=True))))
+        slice_frame.writeTo(self.source).overwrite(F.col("business_date") == F.lit(DAY_2))
+        composite_snapshot = current_snapshot_id(self.spark, self.source)
+
+        all_rows = [
+            merchant_day(DAY_1, MERCHANT_A, payments=1, payment_amount=100),
+            slice_rows[0],
+        ]
+        slice_totals = {
+            name: str(slice_rows[0][name]) if name in daily.AMOUNTS else slice_rows[0][name]
+            for name in daily.METRICS
+        }
+        table_totals = {
+            name: (str(sum(r[name] for r in all_rows)) if name in daily.AMOUNTS else sum(r[name] for r in all_rows))
+            for name in daily.METRICS
+        }
+        reconciliation = {
+            "ok": True,
+            "mode": "date_range",
+            "start_date": DAY_2.isoformat(),
+            "end_date": DAY_2.isoformat(),
+            "pinned_snapshots": False,
+            "input_transactions": 2,
+            "slice_row_count": 1,
+            "slice_totals": slice_totals,
+            "totals": table_totals,
+            "input_ids": sorted([initial["input_id"], new_input]),
+        }
+        daily.write_run(self.spark, self.ledger, {
+            "run_id": str(uuid.uuid4()),
+            "target_table": self.source,
+            "input_id": new_input,
+            "source_snapshots": json.dumps(new_lineage, sort_keys=True),
+            "output_snapshot_id": composite_snapshot,
+            "row_count": 2,
+            "reconciliation": json.dumps(reconciliation),
+            "completed_at": self.completed_at,
+            "pipeline_version": daily.VERSION,
+        })
+        built = self.build()
+        self.assertEqual(built["source_snapshot_id"], composite_snapshot)
+        self.assertEqual(self.platform_rows()[DAY_2]["payment_amount_vnd"], Decimal(350))
+        self.assertEqual(self.monthly_rows()[JAN, MERCHANT_A]["payment_amount_vnd"], Decimal(100))
+        self.assertEqual(self.monthly_rows()[JAN, MERCHANT_B]["payment_amount_vnd"], Decimal(350))
+
+        # Corrupt DAY_2 so two merchants on the same business_date carry different _input_id values.
+        mixed_row = (self.spark.createDataFrame([merchant_day(DAY_2, MERCHANT_A, payments=1, payment_amount=50)], schema)
+                     .withColumn("_input_id", F.lit(initial["input_id"]))
+                     .withColumn("_source_snapshots", F.lit(initial["source_snapshots"])))
+        mixed_row.writeTo(self.source).append()
+        bad_snapshot = current_snapshot_id(self.spark, self.source)
+        bad_rows = [*all_rows, merchant_day(DAY_2, MERCHANT_A, payments=1, payment_amount=50)]
+        bad_totals = {
+            name: (str(sum(r[name] for r in bad_rows)) if name in daily.AMOUNTS else sum(r[name] for r in bad_rows))
+            for name in daily.METRICS
+        }
+        daily.write_run(self.spark, self.ledger, {
+            "run_id": str(uuid.uuid4()),
+            "target_table": self.source,
+            "input_id": new_input,
+            "source_snapshots": json.dumps(new_lineage, sort_keys=True),
+            "output_snapshot_id": bad_snapshot,
+            "row_count": 3,
+            "reconciliation": json.dumps({**reconciliation, "slice_row_count": 2, "totals": bad_totals}),
+            "completed_at": self.completed_at + timedelta(seconds=1),
+            "pipeline_version": daily.VERSION,
+        })
+        with self.assertRaisesRegex(ValueError, "per-date lineage"):
+            self.build()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

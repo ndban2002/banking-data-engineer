@@ -8,7 +8,9 @@ import json
 import uuid
 
 from bronze_loader import current_snapshot_id, identifier
-from gold_daily_merchant import AMOUNTS, MART, METRICS, UNKNOWN_MERCHANT, VERSION as DAILY_VERSION, write_run
+from gold_daily_merchant import (
+    AMOUNTS, MART, METRICS, UNKNOWN_MERCHANT, VERSION as DAILY_VERSION, parse_business_date, write_run,
+)
 from job_reporting import add_report_argument, emit_report
 from silver_loader import read_snapshot, table_properties
 
@@ -115,9 +117,23 @@ def materialize(spark, *, gold_namespace="gold") -> dict:
     ledger = f"lakehouse.{namespace}._materializations"
     run = completed_daily_run(spark, source, ledger)
     source_snapshot = run["output_snapshot_id"]
+    reconciliation = json.loads(run["reconciliation"])
+    mode = reconciliation.get("mode", "full")
+    if mode not in ("full", "date_range"):
+        raise ValueError("daily Gold ledger has an unsupported materialization mode")
     lineage = json.dumps({source: source_snapshot}, sort_keys=True)
+    lineage_inputs = run["input_id"]
+    if mode == "date_range":
+        expected_ids = reconciliation.get("input_ids")
+        if (not isinstance(expected_ids, list)
+                or any(not isinstance(item, str) or not item for item in expected_ids)
+                or len(set(expected_ids)) != len(expected_ids)):
+            raise ValueError("date-range daily Gold run requires distinct non-empty input_ids")
+        ordered_ids = sorted(expected_ids)
+        if ordered_ids != [run["input_id"]]:
+            lineage_inputs = ordered_ids
     fingerprint = hashlib.sha256(json.dumps(
-        [VERSION, lineage, run["input_id"]], separators=(",", ":")).encode()).hexdigest()
+        [VERSION, lineage, lineage_inputs], separators=(",", ":")).encode()).hexdigest()
     properties = {key: value for key, value in table_properties(spark, source).items() if key in BINDING_KEYS}
     properties.update({"gold.pipeline_version": VERSION, "gold.source_table": source})
     targets = {name: f"lakehouse.{namespace}.{name}" for name in (DAILY_PLATFORM, MONTHLY_MERCHANT)}
@@ -135,15 +151,34 @@ def materialize(spark, *, gold_namespace="gold") -> dict:
         daily = (spark.read.option("snapshot-id", str(source_snapshot)).table(source)
                  if source_snapshot is not None else spark.table(source).limit(0))
         daily = daily.persist(StorageLevel.MEMORY_AND_DISK)
-        if (daily.count() != run["row_count"]
-                or daily.where(~F.col("_input_id").eqNullSafe(F.lit(run["input_id"]))).limit(1).count()):
+        if daily.count() != run["row_count"]:
             raise ValueError("daily Gold snapshot does not match its completed run")
+        if mode == "full":
+            if daily.where(~F.col("_input_id").eqNullSafe(F.lit(run["input_id"]))).limit(1).count():
+                raise ValueError("daily Gold snapshot does not match its completed run")
+        else:
+            start = parse_business_date(reconciliation.get("start_date"))
+            end = parse_business_date(reconciliation.get("end_date"))
+            if start > end:
+                raise ValueError("daily Gold ledger has an invalid date range")
+            if (daily.where(F.col("_input_id").isNull() | F.col("_source_snapshots").isNull()).limit(1).count()
+                    or daily.groupBy("business_date").agg(
+                        F.countDistinct("_input_id").alias("n")).where("n <> 1").limit(1).count()):
+                raise ValueError("daily Gold snapshot violates per-date lineage consistency")
+            actual_ids = sorted(row["_input_id"] for row in daily.select("_input_id").distinct().collect())
+            if actual_ids != sorted(reconciliation["input_ids"]):
+                raise ValueError("daily Gold snapshot input_ids do not match its completed run")
+            slice_predicate = (F.col("business_date") >= F.lit(start)) & (F.col("business_date") <= F.lit(end))
+            daily_slice = daily.where(slice_predicate)
+            if (daily_slice.count() != reconciliation.get("slice_row_count")
+                    or daily_slice.where(~F.col("_input_id").eqNullSafe(F.lit(run["input_id"]))).limit(1).count()
+                    or total_metrics(daily_slice) != reconciliation.get("slice_totals")):
+                raise ValueError("daily Gold date slice does not match its completed run")
         invalid_keys = F.col("business_date").isNull() | F.col("merchant_id").isNull()
         if (daily.where(invalid_keys).limit(1).count()
                 or daily.groupBy("business_date", "merchant_id").count().where("count > 1").limit(1).count()):
             raise ValueError("daily Gold snapshot violates merchant/date grain")
         daily_totals = total_metrics(daily)
-        reconciliation = json.loads(run["reconciliation"])
         if not reconciliation.get("ok") or reconciliation.get("totals") != daily_totals:
             raise ValueError("daily Gold ledger totals do not match the recorded snapshot")
 

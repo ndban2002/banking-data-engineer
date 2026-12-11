@@ -52,6 +52,31 @@ def check_success_totals(events, run: dict) -> dict:
     return totals
 
 
+def check_daily_alignment(spark, events, daily_table: str, run: dict) -> None:
+    """Ensure every merchant/day's succeeded totals in daily Gold match the Silver cutoff."""
+    from pyspark.sql import functions as F
+
+    source_snapshot = run["output_snapshot_id"]
+    daily = (spark.read.option("snapshot-id", str(source_snapshot)).table(daily_table)
+             if source_snapshot is not None else spark.table(daily_table).limit(0))
+    if daily.count() != run["row_count"]:
+        raise ValueError("daily Gold snapshot row count does not match its completed run")
+    expected = events.where(F.col("status") == "SUCCEEDED").groupBy("business_date", "merchant_id").agg(
+        F.sum(F.when(F.col("transaction_type") == "PAYMENT", 1).otherwise(0)).cast("long").alias("payment_count"),
+        F.sum(F.when(F.col("transaction_type") == "REFUND", 1).otherwise(0)).cast("long").alias("refund_count"),
+        F.sum(F.when(F.col("transaction_type") == "PAYMENT", F.col("amount_vnd").cast("decimal(38,0)"))
+              .otherwise(F.lit(0).cast("decimal(38,0)"))).alias("payment_amount_vnd"),
+        F.sum(F.when(F.col("transaction_type") == "REFUND", F.col("amount_vnd").cast("decimal(38,0)"))
+              .otherwise(F.lit(0).cast("decimal(38,0)"))).alias("refund_amount_vnd"),
+    )
+    actual = (daily.where((F.col("payment_count") > 0) | (F.col("refund_count") > 0))
+              .select("business_date", "merchant_id", "payment_count", "refund_count",
+                      "payment_amount_vnd", "refund_amount_vnd"))
+    if expected.exceptAll(actual).limit(1).count() or actual.exceptAll(expected).limit(1).count():
+        raise ValueError("daily Gold merchant/day succeeded metrics differ from Silver snapshots; "
+                         "backfill all affected dates before building monthly top transactions")
+
+
 def materialize(spark, *, gold_namespace="gold") -> dict:
     from pyspark import StorageLevel
     from pyspark.sql import functions as F
@@ -96,6 +121,7 @@ def materialize(spark, *, gold_namespace="gold") -> dict:
         frames["transactions"] = frames["transactions"].where(F.col("status") == "SUCCEEDED")
         events = merchant_events(spark, frames).persist(StorageLevel.MEMORY_AND_DISK)
         totals = check_success_totals(events, run)
+        check_daily_alignment(spark, events, daily_table, run)
         lineage = json.dumps(detail_snapshots, sort_keys=True)
         fingerprint = hashlib.sha256(json.dumps([VERSION, run["input_id"]]).encode()).hexdigest()
         output = (build_mart(events).withColumn("_input_id", F.lit(fingerprint))
