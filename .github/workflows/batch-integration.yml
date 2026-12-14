@@ -1,0 +1,122 @@
+name: Batch integration tests
+
+# Slower checks that need a database or the Docker lakehouse stack. The fast unit tests
+# stay in batch-smoke.yml. Run manually with "Run workflow" when needed.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/batch-integration.yml
+      - contracts/**
+      - data-source/**
+      - batch/infra/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/batch-integration.yml
+      - contracts/**
+      - data-source/**
+      - batch/infra/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: batch-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    name: Validate contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pyyaml
+      - name: Check contracts, mappings and simulator DDL agree
+        run: python contracts/validate_contracts.py
+
+  simulator-postgres:
+    name: Simulator tests on PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Throwaway service container. Each test creates and drops its own schema.
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.14'
+      - run: python -m pip install -e "data-source[test]"
+      - name: Run simulator tests including PostgreSQL integration
+        working-directory: data-source
+        run: python -m pytest -q -ra
+
+  lakehouse-runtime:
+    name: Spark and Iceberg runtime tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: batch/infra
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start MinIO, Iceberg REST and Spark
+        run: docker compose up --build -d
+      - name: Wait for the Iceberg REST catalog
+        run: |
+          for attempt in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8181/v1/config >/dev/null && exit 0
+            sleep 3
+          done
+          docker compose ps -a
+          docker compose logs --tail 80 iceberg-rest
+          exit 1
+      - name: Iceberg read/write smoke test
+        run: |
+          docker compose exec -T spark-master /opt/spark/bin/spark-sql \
+            -f /opt/spark/work-dir/bronze-smoke-test.sql
+      - name: Copy runtime tests into the Spark container
+        run: |
+          for test in silver gold gold_rollups gold_monthly_top; do
+            docker compose exec -T spark-master sh -c "cat > /tmp/test_${test}_runtime.py" \
+              < "tests/test_${test}_runtime.py"
+          done
+      - name: Silver runtime tests
+        run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_silver_runtime.py
+      - name: Gold daily merchant and date backfill runtime tests
+        run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_gold_runtime.py
+      - name: Gold rollups runtime tests
+        run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_gold_rollups_runtime.py
+      - name: Gold monthly top transactions runtime tests
+        run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_gold_monthly_top_runtime.py
+      - name: Show service state on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 80
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v

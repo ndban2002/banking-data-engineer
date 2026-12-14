@@ -246,14 +246,29 @@ ngày thay vì bị inner join loại mất. Transaction SUCCEEDED không gán �
 làm job thất bại. Quality pass chưa chứng minh shared source cutoff; PENDING vẫn
 được báo riêng và không tự chặn Gold.
 
-**Baseline dùng full recompute**, chưa tối ưu chỉ xử lý ngày thay đổi. Mỗi lần
-đọc lại toàn bộ fact current state, tính lại mọi merchant/ngày, đối chiếu với một
+**Mặc định dùng full recompute.** Không truyền ngày thì mỗi lần job đọc lại toàn bộ fact current state, tính lại mọi merchant/ngày, đối chiếu với một
 SQL aggregation riêng trên cùng input, rồi ghi toàn bộ mart bằng một Iceberg
 overwrite. Vì vậy late arrival, thay đổi trạng thái/ngày, và nhóm cũ biến mất đều
-được sửa; replay không cộng thêm tiền. Bảng partition theo `business_date`, nhưng
-job không chỉ overwrite partition “hôm nay”. Giới hạn là chi phí scan toàn lịch sử;
-bài tiếp theo mới tối ưu affected dates sau khi có thay đổi nguồn đáng tin cậy.
+được sửa; replay không cộng thêm tiền.
 [Iceberg mô tả overwrite là thao tác nguyên tử trên bảng](https://iceberg.apache.org/docs/1.9.2/spark-writes/).
+
+### Backfill theo ngày nghiệp vụ
+
+Truyền `--business-date YYYY-MM-DD`, hoặc `--start-date` cùng `--end-date` (gồm cả hai đầu), để chỉ tính lại và thay thế các ngày đó. Giao dịch được gán ngày theo `Asia/Ho_Chi_Minh`.
+
+```bash
+docker compose exec -T spark-master /opt/spark/bin/spark-submit \
+  --master spark://spark-master:7077 \
+  /opt/spark/work-dir/jobs/gold_daily_merchant.py \
+  --silver-namespace silver --gold-namespace gold \
+  --start-date 2026-11-05 --end-date 2026-11-11
+```
+
+- Mặc định đọc snapshot Silver hiện hành và chạy quality gate trên đó. Thêm `--pinned-snapshots '<JSON bốn snapshot>'` để đọc đúng bộ snapshot đã lưu, kể cả khi Silver đã có bản mới hơn. Job kiểm tra từng snapshot tồn tại, và vẫn chạy đủ quality gate. Không dùng chung với `--source-snapshots`.
+- Ghi bằng overwrite theo điều kiện ngày, nên ngày không còn giao dịch vẫn bị xóa sạch. Sau commit, job đọc lại snapshot và kiểm tra phần trong phạm vi khớp kết quả đã tính, phần ngoài phạm vi giống hệt snapshot trước khi ghi.
+- Ledger ghi `mode: date_range`, khoảng ngày, `slice_row_count`, `slice_totals`, tổng toàn bảng `totals` và `input_ids`. `row_count` của ledger là số dòng cả bảng.
+- Mỗi ngày chỉ mang một `_input_id`. `gold_rollups.py` chấp nhận bảng ghép từ nhiều lần backfill nếu mọi ngày nhất quán và khớp ledger. `gold_monthly_top_transactions.py` so từng merchant/ngày với Silver và từ chối chạy khi còn ngày chưa backfill, ví dụ giao dịch đổi ngày nghiệp vụ mà mới backfill một trong hai ngày.
+- Chạy lại cùng khoảng ngày và cùng input cho cùng kết quả, không cộng tiền lần hai.
 
 Sau ghi, job đọc lại đúng snapshot output và so với dữ liệu đã kiểm tra, rồi ghi
 `lakehouse.gold._materializations`: run ID, input fingerprint, snapshot nguồn,
@@ -404,7 +419,7 @@ Các ca kiểm thử Gold có expected metric cụ thể: UTC sát nửa đêm V
 payment ngày D/refund ngày D+1, FAILED/PENDING, unknown merchant, replay,
 late arrival, nhóm ngày cũ biến mất, gate chặn publication, snapshot input cố
 định, crash trước ledger, tổng tiền vượt BIGINT và empty input xóa các nhóm cũ. Test dọn đúng namespace
-do nó tạo; không ghi vào dataset đang dùng.
+do nó tạo; không ghi vào dataset đang dùng. Test backfill kiểm tra thêm: một ngày khớp full rebuild, retry và đọc snapshot đã ghim sau khi Silver tiến lên, giao dịch đến muộn, giao dịch đổi ngày làm ngày cũ rỗng, và Top 10 từ chối chạy cho đến khi backfill đủ cả hai ngày.
 
 Kiểm thử rollups dùng script riêng để kiểm tra tỷ lệ, đồng hạng, replay và
 chọn đúng snapshot đã hoàn thành:
@@ -415,6 +430,8 @@ docker compose exec -T spark-master sh -c 'cat > /tmp/test_gold_rollups_runtime.
 docker compose exec -T spark-master /opt/spark/bin/spark-submit \
   --master 'local[2]' /tmp/test_gold_rollups_runtime.py
 ```
+
+**CI.** [batch-smoke.yml](../../.github/workflows/batch-smoke.yml) chỉ chạy test nhanh. [batch-integration.yml](../../.github/workflows/batch-integration.yml) chạy riêng ba nhóm kiểm tra chậm: xác thực contracts bằng [validate_contracts.py](../../contracts/validate_contracts.py), test simulator trên PostgreSQL service container, và bốn test runtime Spark/Iceberg trên stack Docker Compose. Workflow này chạy khi có thay đổi trong `contracts/`, `data-source/` hoặc `batch/infra/`, và có thể chạy tay. Chưa có lần chạy thật trên GitHub nào được ghi nhận.
 
 Khi stack chạy, dùng namespace thử nghiệm và chạy tuần tự: full bốn bảng → kiểm tra manifest/số dòng → sửa tên merchant hoặc region customer → full lại hai dimension → sinh giao dịch simulator → incremental accounts/transactions. Chạy lại để quan sát overlap, kiểm tra số dư VND vẫn là `BIGINT`, các trường chủ tài khoản null vẫn được giữ, và watermark riêng cho từng bảng. Dừng simulator trong lúc đối soát liên bảng. Với snapshot rỗng, dùng một schema nguồn thử nghiệm đầy đủ DDL nhưng chưa seed; không xóa dữ liệu đang dùng để thử.
 

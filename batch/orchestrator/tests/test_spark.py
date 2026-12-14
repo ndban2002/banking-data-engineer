@@ -53,3 +53,22 @@ def test_spark_quality_failure_requires_opt_in(monkeypatch):
         assert resource.submit(context, "silver_quality.py", allow_quality_failure=True) == {"ok": False}
         with pytest.raises(dg.Failure):
             resource.submit(context, "silver_quality.py")
+
+
+def test_error_details_are_opt_in_and_limited_to_exception_lines(monkeypatch):
+    stderr = "INFO secret-token\nTraceback (most recent call last):\n  File x\nValueError: Gold quality gate failed\n"
+
+    def run(command, **kwargs):
+        return CompletedProcess(command, 1, "", stderr if kwargs["stderr"] == PIPE else None)
+
+    monkeypatch.setattr(spark.subprocess, "run", run)
+    with dg.build_op_context() as context:
+        with pytest.raises(dg.Failure) as hidden:
+            spark.SparkJobs().submit(context, "gold_daily_merchant.py")
+        assert "error_lines" not in hidden.value.metadata
+
+        monkeypatch.setenv(spark.ERROR_DETAILS_ENV, "1")
+        with pytest.raises(dg.Failure) as shown:
+            spark.SparkJobs().submit(context, "gold_daily_merchant.py")
+
+    assert shown.value.metadata["error_lines"].value == ["ValueError: Gold quality gate failed"]

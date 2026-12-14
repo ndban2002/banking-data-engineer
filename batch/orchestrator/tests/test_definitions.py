@@ -99,8 +99,21 @@ class FakeSpark:
         if script == DAILY_GOLD:
             assert args[args.index("--silver-namespace") + 1] == "silver_test"
             assert args[args.index("--gold-namespace") + 1] == "gold_test"
-            assert json.loads(args[args.index("--source-snapshots") + 1]) == self.snapshots
-            return self.gold_record(DAILY_KEY[-1], self.snapshots)
+            if "--pinned-snapshots" in args:
+                assert "--source-snapshots" not in args
+                self.snapshots_used = json.loads(args[args.index("--pinned-snapshots") + 1])
+            elif "--source-snapshots" in args:
+                assert json.loads(args[args.index("--source-snapshots") + 1]) == self.snapshots
+            record = self.gold_record(DAILY_KEY[-1], self.snapshots)
+            if "--start-date" in args:
+                start = args[args.index("--start-date") + 1]
+                end = args[args.index("--end-date") + 1]
+                record["reconciliation"] = {
+                    "ok": True, "mode": "date_range", "start_date": start, "end_date": end,
+                    "pinned_snapshots": "--pinned-snapshots" in args, "slice_row_count": 1,
+                    "slice_totals": self.totals, "totals": self.totals,
+                }
+            return record
         if script == ROLLUPS:
             sources = {"lakehouse.gold_test.daily_merchant_performance": 9_007_199_254_740_999}
             return {"tables": {table: self.gold_record(table, sources) for table in ROLLUP_TABLES}}
@@ -219,3 +232,71 @@ def test_complete_batch_only_builds_gold_marts_after_daily_gold(fake_spark):
     assert not failed.success
     assert [script for script, _ in fake_spark.calls] == [*BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE]
     assert all(key[0] != "gold" for key in materializations(failed))
+
+
+def daily_call(fake_spark):
+    [args] = [args for script, args in fake_spark.calls if script == DAILY_GOLD]
+    return args
+
+
+def test_full_runs_keep_rebuilding_the_whole_table(fake_spark):
+    result = defs.resolve_job_def("banking_daily").execute_in_process(run_config=RUN_CONFIG)
+
+    assert result.success
+    args = daily_call(fake_spark)
+    assert "--start-date" not in args and "--end-date" not in args
+    assert materializations(result)[DAILY_KEY]["mode"].value == "full"
+
+
+def test_one_partition_replaces_only_that_business_date(fake_spark):
+    job = defs.resolve_job_def("banking_gold_backfill")
+    result = job.execute_in_process(run_config=RUN_CONFIG, partition_key="2026-11-10")
+
+    assert result.success
+    assert [script for script, _ in fake_spark.calls] == [DAILY_GOLD]
+    args = daily_call(fake_spark)
+    assert args[args.index("--start-date") + 1] == "2026-11-10"
+    assert args[args.index("--end-date") + 1] == "2026-11-10"
+    assert "--pinned-snapshots" not in args
+    metadata = materializations(result)[DAILY_KEY]
+    assert metadata["mode"].value == "date_range"
+    assert (metadata["start_date"].value, metadata["end_date"].value) == ("2026-11-10", "2026-11-10")
+    assert metadata["slice_row_count"].value == 1
+
+
+def test_partition_range_is_one_spark_run(fake_spark):
+    job = defs.resolve_job_def("banking_gold_backfill")
+    result = job.execute_in_process(run_config=RUN_CONFIG, tags={
+        "dagster/asset_partition_range_start": "2026-11-05",
+        "dagster/asset_partition_range_end": "2026-11-11",
+    })
+
+    assert result.success
+    args = daily_call(fake_spark)
+    assert args[args.index("--start-date") + 1] == "2026-11-05"
+    assert args[args.index("--end-date") + 1] == "2026-11-11"
+    assert len(fake_spark.calls) == 1
+
+
+def test_pinned_snapshots_are_validated_and_forwarded(fake_spark):
+    job = defs.resolve_job_def("banking_gold_backfill")
+    pinned = {table: str(value) for table, value in fake_spark.snapshots.items()}
+    config = {**RUN_CONFIG, "ops": {"gold__daily_merchant_performance": {"config": {"pinned_snapshots": pinned}}}}
+    result = job.execute_in_process(run_config=config, partition_key="2026-11-10")
+
+    assert result.success
+    assert fake_spark.snapshots_used == fake_spark.snapshots
+    assert materializations(result)[DAILY_KEY]["pinned_snapshots"].value is True
+
+    fake_spark.calls.clear()
+    bad = {**pinned, "lakehouse.silver_test.fact_transactions": "not-a-number"}
+    config["ops"]["gold__daily_merchant_performance"]["config"]["pinned_snapshots"] = bad
+    failed = job.execute_in_process(run_config=config, partition_key="2026-11-10", raise_on_error=False)
+    assert not failed.success
+    assert fake_spark.calls == []
+
+    missing = {"lakehouse.silver_test.dim_accounts": "1"}
+    config["ops"]["gold__daily_merchant_performance"]["config"]["pinned_snapshots"] = missing
+    failed = job.execute_in_process(run_config=config, partition_key="2026-11-10", raise_on_error=False)
+    assert not failed.success
+    assert fake_spark.calls == []

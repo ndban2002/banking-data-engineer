@@ -42,13 +42,42 @@ File cấu hình Dagster cho phép một run hoạt động tại một thời �
 - `banking_rebuild` tiếp tục từ Bronze đã lưu. Dùng khi cần chạy lại Silver và daily Gold với manifest hiện có. Silver bỏ qua batch đã checkpoint nếu fingerprint còn khớp.
 - `banking_refresh_gold` chạy lại quality và daily Gold từ Silver hiện có. Dùng sau khi đã sửa lỗi chất lượng và cần đối chiếu với lần chạy trước.
 - `banking_gold_marts` dựng ba mart tổng hợp từ lần daily Gold đã hoàn thành mới nhất.
+- `banking_gold_backfill` chỉ chứa daily Gold, dùng để backfill các partition ngày.
 - `banking_batch` chạy toàn bộ graph. Schedule `banking_batch_daily` đặt lúc **02:00 giờ Việt Nam**, ở trạng thái tắt khi cài đặt. Có thể bật trong **Automation → Schedules** khi nguồn và tunnel sẵn sàng cho chạy định kỳ.
 
 Trong **Runs**, chọn step để xem batch, snapshot và lý do lỗi. Khi quality fail, mở check `silver_quality` để xem số vi phạm. Sau khi sửa fixture hoặc phục hồi snapshot hợp lệ, dùng **Re-execute → From Failure** để chạy lại check và các bước sau đó. Khi có quarantine, đối chiếu `_quarantine`, `_processed_batches` và `_ingestion_batches` theo batch ID trước khi quyết định sửa hoặc dựng lại Silver. Với lỗi hạ tầng, Dagster hiển thị tên job và mã thoát. Dùng [README Spark](../infra/README.md) để kiểm tra Docker, trạng thái nguồn và Spark application.
 
 Đối chiếu kết quả trong `gold_<hậu tố>._materializations`: `source_snapshots`, `output_snapshot_id`, `row_count`, `reconciliation`. Đọc bảng Gold với `VERSION AS OF <output_snapshot_id>` qua Spark SQL để đối soát đúng lần ghi. Trong hai lần chạy dùng cùng đầu vào, so `source_snapshots`, số dòng và tổng VND. Mỗi lần overwrite thành công có thể tạo snapshot đầu ra mới.
 
-Gold hiện tính lại toàn bộ lịch sử từ Silver. Backfill theo ngày trong Dagster cần cách lưu cutoff và lineage theo ngày trước khi khai báo partition.
+Chạy không chọn partition thì Gold vẫn tính lại toàn bộ lịch sử từ Silver. Chọn partition thì chỉ các ngày nghiệp vụ đó bị thay thế; xem mục bên dưới.
+
+## Backfill theo ngày nghiệp vụ
+
+`daily_merchant_performance` có partition ngày theo `Asia/Ho_Chi_Minh`, bắt đầu từ `2026-11-01` (đổi bằng `BANKING_PARTITIONS_START` khi khởi động). Partition cuối cùng là ngày hôm qua; ngày hiện tại chưa backfill được. Partition chỉ là chỉ mục điều phối. Spark mới là nơi tính ngày nghiệp vụ từ `occurred_at` và thay thế đúng các ngày được chọn.
+
+Asset dùng backfill policy `single_run`: chọn 7 ngày là **một** run Spark với `--start-date` và `--end-date`, đọc Silver một lần. Dagster vẫn hiển thị trạng thái từng ngày.
+
+1. Mở **Jobs → banking_gold_backfill → Partitions → Launch backfill**, hoặc chọn asset `daily_merchant_performance` trong Asset graph rồi **Materialize** và chọn các partition.
+2. Mặc định Spark đọc snapshot Silver hiện hành và chạy quality gate. Muốn dùng bộ snapshot đã lưu, thêm vào run config:
+
+```yaml
+ops:
+  gold__daily_merchant_performance:
+    config:
+      pinned_snapshots:
+        lakehouse.silver_m4_lab.dim_customers: "<snapshot_id>"
+        lakehouse.silver_m4_lab.dim_merchants: "<snapshot_id>"
+        lakehouse.silver_m4_lab.dim_accounts: "<snapshot_id>"
+        lakehouse.silver_m4_lab.fact_transactions: "<snapshot_id>"
+```
+
+Snapshot ID là chuỗi số vì ID Iceberg vượt giới hạn số nguyên của giao diện. Đủ bốn bảng Silver của dataset hiện tại, nếu không run sẽ lỗi trước khi gọi Spark.
+
+3. Metadata của asset hiển thị `mode`, `start_date`, `end_date`, `slice_row_count` và đối soát VND của phạm vi vừa ghi. `row_count` và tổng trong `reconciliation` là của cả bảng sau khi ghép.
+
+Sau backfill, chạy `banking_gold_marts`. Nếu giao dịch đến muộn đổi ngày nghiệp vụ, hãy backfill cả ngày cũ lẫn ngày mới. Top 10 giao dịch sẽ từ chối chạy khi daily Gold còn lệch Silver theo từng merchant/ngày.
+
+`banking_daily`, `banking_rebuild`, `banking_refresh_gold` và `banking_batch` không chọn partition nên vẫn là full rebuild.
 
 ## Kiểm thử nhanh
 

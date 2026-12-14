@@ -1,5 +1,6 @@
 import json
 import os
+from typing import Optional
 
 import dagster as dg
 
@@ -13,6 +14,12 @@ DAILY_MERCHANT = dg.AssetKey(["gold", "daily_merchant_performance"])
 ROLLUP_ASSETS = [dg.AssetKey(["gold", table])
                  for table in ("daily_platform_performance", "monthly_merchant_performance")]
 MONTHLY_TOP = dg.AssetKey(["gold", "monthly_top_transactions"])
+BUSINESS_TIMEZONE = "Asia/Ho_Chi_Minh"
+# Dagster partitions are only an orchestration index. The Spark job owns the Iceberg
+# overwrite predicate and the Vietnam business-date derivation from occurred_at.
+DAILY_PARTITIONS = dg.DailyPartitionsDefinition(
+    start_date=os.environ.get("BANKING_PARTITIONS_START", "2026-11-01"), timezone=BUSINESS_TIMEZONE,
+)
 
 
 @dg.multi_asset(
@@ -122,14 +129,67 @@ def checked_snapshot_args(context: dg.AssetExecutionContext) -> list[str]:
     return []
 
 
-@dg.asset(key=DAILY_MERCHANT, deps=SILVER_ASSETS, group_name="gold", kinds={"spark", "iceberg"})
-def daily_merchant_performance(context: dg.AssetExecutionContext, spark: SparkJobs) -> dg.MaterializeResult:
-    """Reconcile and publish the merchant × Vietnam business day mart on Iceberg."""
+class DailyGoldConfig(dg.Config):
+    # Optional. Snapshot IDs are strings because Iceberg IDs exceed JavaScript's safe integers.
+    pinned_snapshots: Optional[dict[str, Optional[str]]] = None
+
+
+def partition_range(context: dg.AssetExecutionContext) -> tuple[str, str] | None:
+    """Return the inclusive business-date range, or None for a full-table run."""
+    if context.has_partition_key_range:
+        selected = context.partition_key_range
+        return selected.start, selected.end
+    if context.has_partition_key:
+        return context.partition_key, context.partition_key
+    return None
+
+
+def pinned_snapshot_args(spark: SparkJobs, pinned: dict[str, Optional[str]]) -> list[str]:
+    expected = {spark.table("silver", table) for table in SILVER_TABLES}
+    if set(pinned) != expected:
+        raise dg.Failure("pinned_snapshots must name exactly the four Silver tables of this dataset.")
+    snapshots = {}
+    for table, value in pinned.items():
+        if value is not None and not (value.isascii() and value.isdigit()):
+            raise dg.Failure(f"Pinned snapshot for {table} must be a numeric Iceberg snapshot ID or null.")
+        snapshots[table] = None if value is None else int(value)
+    return ["--pinned-snapshots", json.dumps(snapshots, sort_keys=True)]
+
+
+@dg.asset(
+    key=DAILY_MERCHANT, deps=SILVER_ASSETS, group_name="gold", kinds={"spark", "iceberg"},
+    partitions_def=DAILY_PARTITIONS, backfill_policy=dg.BackfillPolicy.single_run(),
+)
+def daily_merchant_performance(
+    context: dg.AssetExecutionContext, spark: SparkJobs, config: DailyGoldConfig,
+) -> dg.MaterializeResult:
+    """Reconcile and publish the merchant × Vietnam business day mart on Iceberg.
+
+    Without a partition selection the whole table is rebuilt. A selected partition range is one
+    Spark run that replaces only those business dates, from current Silver snapshots after the
+    quality gate, or from saved snapshots when `pinned_snapshots` is configured.
+    """
+    selected = partition_range(context)
+    scope = [] if selected is None else ["--start-date", selected[0], "--end-date", selected[1]]
+    inputs = (pinned_snapshot_args(spark, config.pinned_snapshots) if config.pinned_snapshots is not None
+              else checked_snapshot_args(context))
     record = spark.submit(
         context, "gold_daily_merchant.py", "--silver-namespace", spark.namespace("silver"),
-        "--gold-namespace", spark.namespace("gold"), *checked_snapshot_args(context),
+        "--gold-namespace", spark.namespace("gold"), *scope, *inputs,
     )
-    return dg.MaterializeResult(metadata=gold_metadata(record))
+    metadata = gold_metadata(record)
+    reconciliation = record["reconciliation"]
+    if isinstance(reconciliation, dict) and reconciliation.get("mode") == "date_range":
+        metadata.update({
+            "mode": "date_range",
+            "start_date": reconciliation["start_date"],
+            "end_date": reconciliation["end_date"],
+            "slice_row_count": reconciliation["slice_row_count"],
+            "pinned_snapshots": reconciliation["pinned_snapshots"],
+        })
+    else:
+        metadata["mode"] = "full"
+    return dg.MaterializeResult(metadata=metadata)
 
 
 @dg.multi_asset(
@@ -168,6 +228,10 @@ banking_gold_marts = dg.define_asset_job(
     "banking_gold_marts", selection=dg.AssetSelection.assets(gold_rollups, monthly_top_transactions),
     description="Build the remaining Gold marts using the latest completed daily Gold ledger entry.",
 )
+banking_gold_backfill = dg.define_asset_job(
+    "banking_gold_backfill", selection=dg.AssetSelection.assets(daily_merchant_performance),
+    description="Replace selected Vietnam business dates in daily Gold from Silver; select one or more partitions.",
+)
 banking_batch = dg.define_asset_job(
     "banking_batch", selection=dg.AssetSelection.all(),
     description="Run PostgreSQL extraction, Silver validation and all four Gold marts.",
@@ -180,7 +244,8 @@ banking_schedule = dg.ScheduleDefinition(
 defs = dg.Definitions(
     assets=[load_bronze, load_silver, daily_merchant_performance, gold_rollups, monthly_top_transactions],
     asset_checks=[silver_quality],
-    jobs=[banking_daily, banking_rebuild, banking_refresh_gold, banking_gold_marts, banking_batch],
+    jobs=[banking_daily, banking_rebuild, banking_refresh_gold, banking_gold_marts,
+          banking_gold_backfill, banking_batch],
     schedules=[banking_schedule],
     resources={"spark": SparkJobs(
         namespace_suffix=os.environ.get("BANKING_NAMESPACE_SUFFIX", "m4"),

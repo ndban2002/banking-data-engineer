@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -9,6 +10,14 @@ from pydantic import Field, field_validator
 
 INFRA_DIRECTORY = Path(__file__).resolve().parents[2] / "infra"
 REPORT_PREFIX = "BANKING_SPARK_REPORT="
+# Opt-in only: stderr can contain environment details, so it stays discarded by default.
+ERROR_DETAILS_ENV = "BANKING_SPARK_ERROR_DETAILS"
+EXCEPTION_LINE = re.compile(r"^\s*(?:[\w.]+\.)?\w*(?:Error|Exception)\b.*$")
+
+
+def exception_lines(stderr: str, limit: int = 5) -> list[str]:
+    lines = [line.strip()[:400] for line in stderr.splitlines() if EXCEPTION_LINE.match(line)]
+    return lines[-limit:]
 
 
 def snapshot_id(value):
@@ -62,10 +71,12 @@ class SparkJobs(dg.ConfigurableResource):
             f"/opt/spark/work-dir/jobs/{script}", *args, "--orchestration-report",
         ]
         context.log.info(f"Running {script} in dataset {self.namespace_suffix}.")
+        show_errors = os.environ.get(ERROR_DETAILS_ENV) == "1"
         try:
             completed = subprocess.run(
                 command, cwd=self.compose_directory, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace", check=False,
+                stderr=subprocess.PIPE if show_errors else subprocess.DEVNULL,
+                encoding="utf-8", errors="replace", check=False,
             )
         except OSError:
             raise dg.Failure(
@@ -93,7 +104,10 @@ class SparkJobs(dg.ConfigurableResource):
                     })
 
         cause = "did not return a valid report" if status == 0 else f"exited with status {status}"
+        metadata = {"exit_code": status, "namespace_suffix": self.namespace_suffix}
+        if show_errors and completed.stderr:
+            metadata["error_lines"] = dg.MetadataValue.json(exception_lines(completed.stderr))
         raise dg.Failure(
             f"{script} {cause}. Check the Spark application and Docker Compose service status.",
-            metadata={"exit_code": status, "namespace_suffix": self.namespace_suffix},
+            metadata=metadata,
         )
