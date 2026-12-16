@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Start MinIO, Iceberg REST and Spark
+      - name: Start MinIO, Iceberg REST, Spark and ClickHouse
         run: docker compose up --build -d
       - name: Wait for the Iceberg REST catalog
         run: |
@@ -100,7 +100,7 @@ jobs:
             -f /opt/spark/work-dir/bronze-smoke-test.sql
       - name: Copy runtime tests into the Spark container
         run: |
-          for test in silver gold gold_rollups gold_monthly_top; do
+          for test in silver gold gold_rollups gold_monthly_top clickhouse_publish; do
             docker compose exec -T spark-master sh -c "cat > /tmp/test_${test}_runtime.py" \
               < "tests/test_${test}_runtime.py"
           done
@@ -112,6 +112,16 @@ jobs:
         run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_gold_rollups_runtime.py
       - name: Gold monthly top transactions runtime tests
         run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_gold_monthly_top_runtime.py
+      - name: Wait for ClickHouse
+        run: |
+          for attempt in $(seq 1 40); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q clickhouse)")" = healthy ] && exit 0
+            sleep 3
+          done
+          docker compose logs --tail 80 clickhouse
+          exit 1
+      - name: ClickHouse publisher runtime tests
+        run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_clickhouse_publish_runtime.py
       - name: Show service state on failure
         if: failure()
         run: |

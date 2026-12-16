@@ -78,6 +78,10 @@ services:
       SOURCE_PG_SCHEMA: ${SOURCE_PG_SCHEMA:-core_sim}
       SOURCE_PG_USER: ${SOURCE_PG_USER:-}
       SOURCE_PG_PASSWORD: ${SOURCE_PG_PASSWORD:-}
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_HTTP_PORT: "8123"
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-banking}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-banking123}
     command:
       - /bin/bash
       - -lc
@@ -132,9 +136,34 @@ services:
       - "127.0.0.1:${SPARK_WORKER_UI_PORT:-8081}:8081"
     networks: [lakehouse]
 
+  clickhouse:
+    # 25.8 is an LTS line; the full patch version is pinned for reproducible runs.
+    image: clickhouse/clickhouse-server:25.8.33.6
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-serving}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-banking}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-banking123}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "0"
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user \"$${CLICKHOUSE_USER}\" --password \"$${CLICKHOUSE_PASSWORD}\" -q 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "127.0.0.1:${CLICKHOUSE_NATIVE_PORT:-9004}:9000"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    networks: [lakehouse]
+
 volumes:
   minio-data:
   iceberg-catalog:
+  clickhouse-data:
 
 networks:
   lakehouse:

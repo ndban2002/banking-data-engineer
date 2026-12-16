@@ -3,6 +3,7 @@ FROM apache/spark:${SPARK_VERSION}-python3
 
 ARG ICEBERG_VERSION=1.9.2
 ARG POSTGRES_JDBC_VERSION=42.7.5
+ARG CLICKHOUSE_JDBC_VERSION=0.9.9
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends gettext-base curl && rm -rf /var/lib/apt/lists/* && \
@@ -12,7 +13,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends gettext-base cu
     curl -fL "https://repo1.maven.org/maven2/org/apache/iceberg/iceberg-aws-bundle/${ICEBERG_VERSION}/iceberg-aws-bundle-${ICEBERG_VERSION}.jar" \
       -o "/opt/spark/jars/iceberg-aws-bundle-${ICEBERG_VERSION}.jar" && \
     curl -fL "https://repo1.maven.org/maven2/org/postgresql/postgresql/${POSTGRES_JDBC_VERSION}/postgresql-${POSTGRES_JDBC_VERSION}.jar" \
-      -o "/opt/spark/jars/postgresql-${POSTGRES_JDBC_VERSION}.jar"
+      -o "/opt/spark/jars/postgresql-${POSTGRES_JDBC_VERSION}.jar" && \
+    curl -fL "https://repo1.maven.org/maven2/com/clickhouse/clickhouse-jdbc/${CLICKHOUSE_JDBC_VERSION}/clickhouse-jdbc-${CLICKHOUSE_JDBC_VERSION}-all.jar" \
+      -o "/opt/spark/jars/clickhouse-jdbc-${CLICKHOUSE_JDBC_VERSION}-all.jar"
 
 COPY spark-defaults.conf.template /opt/spark/conf/spark-defaults.conf.template
 USER 185

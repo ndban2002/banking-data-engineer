@@ -384,6 +384,49 @@ WHERE business_month = DATE '2026-11-01'
 ORDER BY transaction_rank;
 ```
 
+## ClickHouse — phục vụ daily merchant
+
+Stack có ClickHouse **25.8.33.6** (dòng LTS) một node. Dữ liệu nằm trong volume `clickhouse-data`, HTTP ở cổng `127.0.0.1:8123`, native ở `127.0.0.1:9004`. User và mật khẩu lab đặt bằng `CLICKHOUSE_USER` và `CLICKHOUSE_PASSWORD` trong `.env`. Image Spark có thêm ClickHouse JDBC **0.9.9**. Sau khi pull thay đổi này, chạy `docker compose up --build -d` để build lại image.
+
+[publish_clickhouse.py](jobs/publish_clickhouse.py) đẩy run daily Gold đã hoàn thành mới nhất sang bảng native `<database>.daily_merchant_performance`:
+
+```bash
+docker compose exec -T spark-master /opt/spark/bin/spark-submit \
+  --master spark://spark-master:7077 \
+  /opt/spark/work-dir/jobs/publish_clickhouse.py \
+  --gold-namespace gold --clickhouse-database serving
+```
+
+Trình tự một lần publish:
+
+1. Chọn run hoàn thành mới nhất trong `_materializations`, đọc đúng `output_snapshot_id` của run đó, kiểm tra số dòng và tổng tiền khớp ledger.
+2. Tạo bảng staging mới (`MergeTree`, `ORDER BY (business_date, merchant_id)`), Spark ghi qua JDBC.
+3. Kiểm tra staging: số dòng, không trùng khóa merchant/ngày, tổng của mọi metric khớp ledger. Spark đọc lại staging và so từng dòng với snapshot Iceberg.
+4. Ghi dòng `prepared` vào `<database>._publications` với UUID của staging, rồi `EXCHANGE TABLES` staging với bảng live. Xác nhận bảng live mang UUID staging, ghi dòng `published`, rồi xóa bản cũ.
+
+Lần chạy sau luôn đối chiếu trước. Nếu dòng `prepared` cuối có UUID trùng bảng live, việc đổi bảng đã xảy ra nên job chỉ ghi `published`, không đổi lần nữa. Nếu không trùng, staging chưa bao giờ hiển thị cho người đọc nên job xóa nó và ghi `abandoned`. Nếu snapshot đã được publish, job trả `already_published` và không ghi gì. Job dừng khi bảng live bị đổi ngoài publisher, khi schema lệch, hoặc khi database đang thuộc namespace Gold khác.
+
+Giới hạn: tính nguyên tử chỉ trong một node ClickHouse với database `Atomic`, không phải transaction xuyên Iceberg và ClickHouse. Chạy một publisher cho mỗi database. Bảng được thay thế toàn bộ mỗi lần publish, chưa có incremental.
+
+```sql
+SELECT business_date, merchant_id, payment_amount_vnd, refund_amount_vnd, net_amount_vnd
+FROM serving.daily_merchant_performance ORDER BY business_date, merchant_id;
+
+SELECT created_at, status, source_snapshot_id, row_count, publish_id
+FROM serving._publications ORDER BY created_at DESC;
+```
+
+Nghiệm thu ngày 14/12/2026 trên `gold_m4_20261125_c814df6b` → `serving_lab`: 240 dòng, 240 khóa merchant/ngày khác nhau, payment 4.046.349.000, refund 105.230.000, net 3.941.119.000 VND, 31.808 giao dịch, khớp ledger. Chạy lại cùng snapshot trả `already_published`.
+
+Runtime test [test_clickhouse_publish_runtime.py](tests/test_clickhouse_publish_runtime.py) chạy trong container Spark, với database ClickHouse và namespace Gold riêng, dọn sau khi xong. Các ca: publish lần đầu, chạy lại không đổi, snapshot mới, snapshot rỗng, tổng vượt BIGINT, crash trước khi đổi bảng (bảng live giữ nguyên), crash sau khi đổi nhưng trước checkpoint (không đổi ngược), ledger sai, và bảng live bị thay ngoài publisher.
+
+```bash
+docker compose exec -T spark-master sh -c 'cat > /tmp/test_clickhouse_publish_runtime.py' \
+  < tests/test_clickhouse_publish_runtime.py
+docker compose exec -T spark-master /opt/spark/bin/spark-submit \
+  --master 'local[2]' /tmp/test_clickhouse_publish_runtime.py
+```
+
 ## Kiểm thử code và nghiệm thu runtime
 
 Từ root repo, với Python 3.10+ và pytest đã cài:
