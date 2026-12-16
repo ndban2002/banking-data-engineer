@@ -443,6 +443,20 @@ Cấu hình provisioning tự động nạp từ `batch/infra/grafana/`:
 
 Nghiệm thu ngày 16/12/2026 qua API truy vấn `/api/ds/query` của Grafana trên `serving_m4_20261125_c814df6b`: datasource đạt `OK`, cả 11/11 panel trả kết quả khớp **0 VND** với ledger Gold (`240 dòng`, `12 ngày nghiệp vụ`, `20 merchant`, payment `4.046.349.000`, refund `105.230.000`, net `3.941.119.000 VND`, `publish_id = bccdd65280e244c492e5f714c4bfe1d7`).
 
+## Benchmark — Spark SQL (Iceberg) vs. ClickHouse native
+
+[benchmark_serving.py](jobs/benchmark_serving.py) chạy cùng ba truy vấn chuẩn (`count_sum`, `top_merchants`, `date_range`) trên đúng `output_snapshot_id` đã hoàn thành của bảng Gold Iceberg và bản đã publish trong ClickHouse, xác nhận khớp kết quả **0 VND** trước khi đo latency cold/warm, `system.query_log`, dung lượng lưu trữ và chi phí publish:
+
+```bash
+docker compose exec -T spark-master /opt/spark/bin/spark-submit \
+  --master spark://spark-master:7077 \
+  /opt/spark/work-dir/jobs/benchmark_serving.py \
+  --gold-namespace gold --clickhouse-database serving \
+  --iterations 7 --measure-publish
+```
+
+Số liệu lần chạy thực tế, giải thích hành vi `index_granularity` của khóa sắp xếp `ORDER BY (business_date, merchant_id)`, overhead file nhỏ trên Parquet/MinIO và phân tích điểm hòa vốn của lớp Serving được ghi riêng tại [BENCHMARK_SERVING.md](BENCHMARK_SERVING.md).
+
 ## Kiểm thử code và nghiệm thu runtime
 
 Từ root repo, với Python 3.10+ và pytest đã cài:
