@@ -19,7 +19,9 @@ SILVER_GATE = "silver_quality.py"
 DAILY_GOLD = "gold_daily_merchant.py"
 ROLLUPS = "gold_rollups.py"
 TOP_TRANSACTIONS = "gold_monthly_top_transactions.py"
+PUBLISH_CLICKHOUSE = "publish_clickhouse.py"
 DAILY_KEY = ("gold", "daily_merchant_performance")
+SERVING_KEY = ("serving", "daily_merchant_performance")
 ROLLUP_TABLES = ("daily_platform_performance", "monthly_merchant_performance")
 RUN_CONFIG = {"resources": {"spark": {"config": {"namespace_suffix": "test"}}}}
 QUALITY_CHECKS = (
@@ -36,6 +38,7 @@ class FakeSpark:
     def __init__(self):
         self.calls = []
         self.quality_failed = False
+        self.already_published = False
         self.snapshots = {
             f"lakehouse.silver_test.{table}": 9_007_199_254_740_993 + index
             for index, table in enumerate(TABLES.values())
@@ -119,6 +122,22 @@ class FakeSpark:
             return {"tables": {table: self.gold_record(table, sources) for table in ROLLUP_TABLES}}
         if script == TOP_TRANSACTIONS:
             return self.gold_record("monthly_top_transactions", self.snapshots)
+        if script == PUBLISH_CLICKHOUSE:
+            assert args[args.index("--gold-namespace") + 1] == "gold_test"
+            database = args[args.index("--clickhouse-database") + 1]
+            report = {
+                "status": "already_published" if self.already_published else "published",
+                "recovery": None,
+                "publish_id": "publish-1",
+                "target_table": f"{database}.daily_merchant_performance",
+                "source_run_id": "completed-gold-run",
+                "source_snapshot_id": 9_007_199_254_740_999,
+                "live_uuid": "00000000-0000-4000-8000-000000000001",
+                "row_count": 1,
+            }
+            if not self.already_published:
+                report["totals"] = self.totals
+            return report
         pytest.fail(f"Unrecognized Spark job {script}")
 
     def gold_record(self, table, sources):
@@ -220,10 +239,14 @@ def test_complete_batch_only_builds_gold_marts_after_daily_gold(fake_spark):
     assert result.success
     scripts = [script for script, _ in fake_spark.calls]
     assert scripts[:7] == [*BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE, DAILY_GOLD]
-    assert set(scripts[7:]) == {ROLLUPS, TOP_TRANSACTIONS}
-    assert {key[-1] for key in materializations(result) if key[0] == "gold"} == {
+    assert set(scripts[7:]) == {ROLLUPS, TOP_TRANSACTIONS, PUBLISH_CLICKHOUSE}
+    assets = materializations(result)
+    assert {key[-1] for key in assets if key[0] == "gold"} == {
         DAILY_KEY[-1], *ROLLUP_TABLES, "monthly_top_transactions",
     }
+    assert SERVING_KEY in assets
+    assert assets[SERVING_KEY]["table"].value == "serving_test.daily_merchant_performance"
+    assert assets[SERVING_KEY]["source_snapshot_id"].value == "9007199254740999"
 
     fake_spark.quality_failed = True
     fake_spark.calls.clear()
@@ -231,7 +254,7 @@ def test_complete_batch_only_builds_gold_marts_after_daily_gold(fake_spark):
 
     assert not failed.success
     assert [script for script, _ in fake_spark.calls] == [*BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE]
-    assert all(key[0] != "gold" for key in materializations(failed))
+    assert all(key[0] not in ("gold", "serving") for key in materializations(failed))
 
 
 def daily_call(fake_spark):
@@ -300,3 +323,27 @@ def test_pinned_snapshots_are_validated_and_forwarded(fake_spark):
     failed = job.execute_in_process(run_config=config, partition_key="2026-11-10", raise_on_error=False)
     assert not failed.success
     assert fake_spark.calls == []
+
+
+def test_publish_serving_job_handles_custom_database_and_idempotent_rerun(fake_spark):
+    job = defs.resolve_job_def("banking_publish_serving")
+    custom_config = {
+        "resources": {"spark": {"config": {"namespace_suffix": "test", "clickhouse_database": "serving_custom"}}},
+    }
+    first = job.execute_in_process(run_config=custom_config)
+
+    assert first.success
+    assert [script for script, _ in fake_spark.calls] == [PUBLISH_CLICKHOUSE]
+    first_meta = materializations(first)[SERVING_KEY]
+    assert first_meta["table"].value == "serving_custom.daily_merchant_performance"
+    assert first_meta["status"].value == "published"
+    assert first_meta["totals"].value == fake_spark.totals
+
+    fake_spark.already_published = True
+    fake_spark.calls.clear()
+    second = job.execute_in_process(run_config=custom_config)
+
+    assert second.success
+    second_meta = materializations(second)[SERVING_KEY]
+    assert second_meta["status"].value == "already_published"
+    assert "totals" not in second_meta

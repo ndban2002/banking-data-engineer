@@ -3,7 +3,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 import dagster as dg
 from pydantic import Field, field_validator
@@ -49,17 +49,28 @@ class SparkJobs(dg.ConfigurableResource):
     namespace_suffix: str = "m4"
     load_mode: Literal["full", "incremental"] = "full"
     overlap_minutes: int = Field(default=5, ge=0, le=525600)
+    clickhouse_database: Optional[str] = None
     compose_directory: str = str(INFRA_DIRECTORY)
 
     @field_validator("namespace_suffix")
     @classmethod
     def validate_suffix(cls, suffix: str) -> str:
-        if not re.fullmatch(r"[a-z0-9_]{1,56}", suffix):
-            raise ValueError("Namespace suffix must be 1–56 lowercase letters, digits, or underscores.")
+        if not re.fullmatch(r"[a-z0-9_]{1,55}", suffix):
+            raise ValueError("Namespace suffix must be 1–55 lowercase letters, digits, or underscores.")
         return suffix
+
+    @field_validator("clickhouse_database")
+    @classmethod
+    def validate_clickhouse_database(cls, database: Optional[str]) -> Optional[str]:
+        if database is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", database):
+            raise ValueError("ClickHouse database must be a simple SQL identifier (at most 63 characters).")
+        return database
 
     def namespace(self, layer: str) -> str:
         return f"{layer}_{self.namespace_suffix}"
+
+    def serving_database(self) -> str:
+        return self.clickhouse_database or self.namespace("serving")
 
     def table(self, layer: str, table: str) -> str:
         return f"lakehouse.{self.namespace(layer)}.{table}"

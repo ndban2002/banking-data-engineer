@@ -14,6 +14,7 @@ DAILY_MERCHANT = dg.AssetKey(["gold", "daily_merchant_performance"])
 ROLLUP_ASSETS = [dg.AssetKey(["gold", table])
                  for table in ("daily_platform_performance", "monthly_merchant_performance")]
 MONTHLY_TOP = dg.AssetKey(["gold", "monthly_top_transactions"])
+SERVING_DAILY_MERCHANT = dg.AssetKey(["serving", "daily_merchant_performance"])
 BUSINESS_TIMEZONE = "Asia/Ho_Chi_Minh"
 # Dagster partitions are only an orchestration index. The Spark job owns the Iceberg
 # overwrite predicate and the Vietnam business-date derivation from occurred_at.
@@ -114,6 +115,22 @@ def gold_metadata(record: dict) -> dict:
     }
 
 
+def serving_metadata(report: dict) -> dict:
+    metadata = {
+        "table": report["target_table"],
+        "status": report["status"],
+        "publish_id": report["publish_id"],
+        "source_run_id": report["source_run_id"],
+        "source_snapshot_id": snapshot_id(report["source_snapshot_id"]),
+        "live_uuid": report["live_uuid"],
+        "row_count": report["row_count"],
+        "recovery": report["recovery"],
+    }
+    if "totals" in report:
+        metadata["totals"] = dg.MetadataValue.json(report["totals"])
+    return metadata
+
+
 def checked_snapshot_args(context: dg.AssetExecutionContext) -> list[str]:
     # A from-failure retry or a direct asset run may have no evaluation in this run.
     # Spark always pins and validates its own inputs before committing Gold.
@@ -211,6 +228,17 @@ def monthly_top_transactions(context: dg.AssetExecutionContext, spark: SparkJobs
     return dg.MaterializeResult(metadata=gold_metadata(record))
 
 
+@dg.asset(key=SERVING_DAILY_MERCHANT, deps=[DAILY_MERCHANT],
+          group_name="serving", kinds={"spark", "clickhouse"})
+def serving_daily_merchant_performance(context: dg.AssetExecutionContext, spark: SparkJobs) -> dg.MaterializeResult:
+    """Publish the latest completed daily Gold snapshot from Iceberg to native ClickHouse."""
+    report = spark.submit(
+        context, "publish_clickhouse.py", "--gold-namespace", spark.namespace("gold"),
+        "--clickhouse-database", spark.serving_database(),
+    )
+    return dg.MaterializeResult(metadata=serving_metadata(report))
+
+
 banking_daily = dg.define_asset_job(
     "banking_daily", selection=dg.AssetSelection.assets(load_bronze, load_silver, daily_merchant_performance),
     description="Read PostgreSQL, load Bronze and Silver, then validate Silver and publish daily Gold.",
@@ -232,9 +260,13 @@ banking_gold_backfill = dg.define_asset_job(
     "banking_gold_backfill", selection=dg.AssetSelection.assets(daily_merchant_performance),
     description="Replace selected Vietnam business dates in daily Gold from Silver; select one or more partitions.",
 )
+banking_publish_serving = dg.define_asset_job(
+    "banking_publish_serving", selection=dg.AssetSelection.assets(serving_daily_merchant_performance),
+    description="Publish the latest completed daily Gold snapshot from Iceberg to native ClickHouse.",
+)
 banking_batch = dg.define_asset_job(
     "banking_batch", selection=dg.AssetSelection.all(),
-    description="Run PostgreSQL extraction, Silver validation and all four Gold marts.",
+    description="Run PostgreSQL extraction, Silver validation, all four Gold marts and ClickHouse publication.",
 )
 banking_schedule = dg.ScheduleDefinition(
     name="banking_batch_daily", job=banking_batch, cron_schedule="0 2 * * *",
@@ -242,15 +274,17 @@ banking_schedule = dg.ScheduleDefinition(
 )
 
 defs = dg.Definitions(
-    assets=[load_bronze, load_silver, daily_merchant_performance, gold_rollups, monthly_top_transactions],
+    assets=[load_bronze, load_silver, daily_merchant_performance, gold_rollups,
+            monthly_top_transactions, serving_daily_merchant_performance],
     asset_checks=[silver_quality],
     jobs=[banking_daily, banking_rebuild, banking_refresh_gold, banking_gold_marts,
-          banking_gold_backfill, banking_batch],
+          banking_gold_backfill, banking_publish_serving, banking_batch],
     schedules=[banking_schedule],
     resources={"spark": SparkJobs(
         namespace_suffix=os.environ.get("BANKING_NAMESPACE_SUFFIX", "m4"),
         load_mode=os.environ.get("BANKING_LOAD_MODE", "full"),
         overlap_minutes=int(os.environ.get("BANKING_OVERLAP_MINUTES", "5")),
+        clickhouse_database=os.environ.get("BANKING_CLICKHOUSE_DATABASE") or None,
     )},
     executor=dg.in_process_executor,
 )

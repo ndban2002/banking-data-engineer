@@ -72,3 +72,10 @@ def test_error_details_are_opt_in_and_limited_to_exception_lines(monkeypatch):
             spark.SparkJobs().submit(context, "gold_daily_merchant.py")
 
     assert shown.value.metadata["error_lines"].value == ["ValueError: Gold quality gate failed"]
+
+
+def test_serving_database_defaults_to_suffix_and_validates_override():
+    assert spark.SparkJobs(namespace_suffix="lab_1").serving_database() == "serving_lab_1"
+    assert spark.SparkJobs(namespace_suffix="lab_1", clickhouse_database="serving_live").serving_database() == "serving_live"
+    with pytest.raises(Exception):
+        spark.SparkJobs(clickhouse_database="bad-db;")

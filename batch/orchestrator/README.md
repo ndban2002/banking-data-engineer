@@ -20,7 +20,7 @@ cp -n dagster.yaml.example "$DAGSTER_HOME/dagster.yaml"
 dagster dev -w workspace.yaml -h 127.0.0.1 -p 3000
 ```
 
-Mở [Dagster UI](http://127.0.0.1:3000), chọn **Jobs → banking_daily → Launchpad → Launch Run**. Với ví dụ trên, Spark ghi vào `bronze_m4_lab`, `silver_m4_lab` và `gold_m4_lab`. Dùng hậu tố và `DAGSTER_HOME` riêng cho mỗi bộ dữ liệu để lịch sử của các asset hiển thị đúng namespace. Hậu tố mặc định là `m4`. Có thể đặt `BANKING_LOAD_MODE=incremental` cho accounts và transactions khi khởi động lại Dagster. Customers và merchants luôn đọc full. `BANKING_OVERLAP_MINUTES` mặc định là `5`.
+Mở [Dagster UI](http://127.0.0.1:3000), chọn **Jobs → banking_daily → Launchpad → Launch Run**. Với ví dụ trên, Spark ghi vào `bronze_m4_lab`, `silver_m4_lab`, `gold_m4_lab` và khi publish serving sẽ ghi vào database ClickHouse `serving_m4_lab` (có thể ghi đè tên database bằng biến môi trường `BANKING_CLICKHOUSE_DATABASE`). Dùng hậu tố và `DAGSTER_HOME` riêng cho mỗi bộ dữ liệu để lịch sử của các asset hiển thị đúng namespace. Hậu tố mặc định là `m4`. Có thể đặt `BANKING_LOAD_MODE=incremental` cho accounts và transactions khi khởi động lại Dagster. Customers và merchants luôn đọc full. `BANKING_OVERLAP_MINUTES` mặc định là `5`.
 
 File cấu hình Dagster cho phép một run hoạt động tại một thời điểm. Chạy writer qua cùng Dagster instance. Nếu đã hủy run, kiểm tra [Spark master UI](http://localhost:8080) để chắc rằng Spark application cũ đã dừng trước khi chạy writer tiếp theo. Khi đối soát với PostgreSQL, giữ nguồn ổn định trong cả bốn lần đọc JDBC.
 
@@ -37,13 +37,15 @@ File cấu hình Dagster cho phép một run hoạt động tại một thời �
 | Silver quality | Blocking check `silver_quality` trên `fact_transactions` đọc cả bốn bảng. Check hiển thị snapshot đã đọc, số vi phạm của 16 kiểm tra nghiệp vụ, số dòng quarantine và số tham chiếu batch chưa có checkpoint. |
 | Gold | `daily_merchant_performance` tính theo merchant × ngày Việt Nam. Khi có check trong cùng run, Dagster chuyển chính xác các snapshot đã duyệt cho Spark. Spark kiểm tra đầu vào, đối soát số đếm và tiền, rồi ghi `_materializations`. UI hiển thị snapshot đầu vào, đầu ra, số dòng và đối soát VND. |
 | Gold tổng hợp | `daily_platform_performance` và `monthly_merchant_performance` đọc snapshot daily Gold đã hoàn thành trong ledger. `monthly_top_transactions` lấy snapshot Silver accounts và transactions từ cùng bản ghi daily Gold. |
+| Serving (ClickHouse) | `serving / daily_merchant_performance` đọc snapshot daily Gold đã hoàn thành trong ledger, nạp và kiểm tra bảng staging, lưu manifest UUID rồi `EXCHANGE TABLES` sang bảng live trong ClickHouse. Metadata hiển thị `status`, `publish_id`, `source_snapshot_id`, `live_uuid`, `row_count` và `totals`. |
 
 - `banking_daily` chạy từ PostgreSQL qua Bronze, Silver, quality và daily Gold. Full load tạo lần quan sát mới trong Bronze.
 - `banking_rebuild` tiếp tục từ Bronze đã lưu. Dùng khi cần chạy lại Silver và daily Gold với manifest hiện có. Silver bỏ qua batch đã checkpoint nếu fingerprint còn khớp.
 - `banking_refresh_gold` chạy lại quality và daily Gold từ Silver hiện có. Dùng sau khi đã sửa lỗi chất lượng và cần đối chiếu với lần chạy trước.
 - `banking_gold_marts` dựng ba mart tổng hợp từ lần daily Gold đã hoàn thành mới nhất.
 - `banking_gold_backfill` chỉ chứa daily Gold, dùng để backfill các partition ngày.
-- `banking_batch` chạy toàn bộ graph. Schedule `banking_batch_daily` đặt lúc **02:00 giờ Việt Nam**, ở trạng thái tắt khi cài đặt. Có thể bật trong **Automation → Schedules** khi nguồn và tunnel sẵn sàng cho chạy định kỳ.
+- `banking_publish_serving` đẩy snapshot daily Gold đã hoàn thành mới nhất từ Iceberg sang bảng native ClickHouse.
+- `banking_batch` chạy toàn bộ graph (từ Bronze đến 4 mart Gold và publish ClickHouse). Schedule `banking_batch_daily` đặt lúc **02:00 giờ Việt Nam**, ở trạng thái tắt khi cài đặt. Có thể bật trong **Automation → Schedules** khi nguồn và tunnel sẵn sàng cho chạy định kỳ.
 
 Trong **Runs**, chọn step để xem batch, snapshot và lý do lỗi. Khi quality fail, mở check `silver_quality` để xem số vi phạm. Sau khi sửa fixture hoặc phục hồi snapshot hợp lệ, dùng **Re-execute → From Failure** để chạy lại check và các bước sau đó. Khi có quarantine, đối chiếu `_quarantine`, `_processed_batches` và `_ingestion_batches` theo batch ID trước khi quyết định sửa hoặc dựng lại Silver. Với lỗi hạ tầng, Dagster hiển thị tên job và mã thoát. Dùng [README Spark](../infra/README.md) để kiểm tra Docker, trạng thái nguồn và Spark application.
 
@@ -75,7 +77,7 @@ Snapshot ID là chuỗi số vì ID Iceberg vượt giới hạn số nguyên c�
 
 3. Metadata của asset hiển thị `mode`, `start_date`, `end_date`, `slice_row_count` và đối soát VND của phạm vi vừa ghi. `row_count` và tổng trong `reconciliation` là của cả bảng sau khi ghép.
 
-Sau backfill, chạy `banking_gold_marts`. Nếu giao dịch đến muộn đổi ngày nghiệp vụ, hãy backfill cả ngày cũ lẫn ngày mới. Top 10 giao dịch sẽ từ chối chạy khi daily Gold còn lệch Silver theo từng merchant/ngày.
+Sau backfill, chạy `banking_gold_marts` để làm mới các mart tổng hợp và `banking_publish_serving` để cập nhật bảng phục vụ trên ClickHouse. Nếu giao dịch đến muộn đổi ngày nghiệp vụ, hãy backfill cả ngày cũ lẫn ngày mới. Top 10 giao dịch sẽ từ chối chạy khi daily Gold còn lệch Silver theo từng merchant/ngày.
 
 `banking_daily`, `banking_rebuild`, `banking_refresh_gold` và `banking_batch` không chọn partition nên vẫn là full rebuild.
 
