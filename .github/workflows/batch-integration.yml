@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Start MinIO, Iceberg REST, Spark and ClickHouse
+      - name: Start MinIO, Iceberg REST, Spark, ClickHouse and Grafana
         run: docker compose up --build -d
       - name: Wait for the Iceberg REST catalog
         run: |
@@ -122,6 +122,14 @@ jobs:
           exit 1
       - name: ClickHouse publisher runtime tests
         run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_clickhouse_publish_runtime.py
+      - name: Verify Grafana ClickHouse datasource and provisioned dashboard
+        run: |
+          for attempt in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:3001/api/health >/dev/null && break
+            sleep 3
+          done
+          curl -fsS -u admin:banking123 http://127.0.0.1:3001/api/datasources/uid/banking-clickhouse/health | grep -q '"OK"'
+          curl -fsS -u admin:banking123 http://127.0.0.1:3001/api/dashboards/uid/banking-daily-merchant-m5 | grep -q '"banking-daily-merchant-m5"'
       - name: Show service state on failure
         if: failure()
         run: |

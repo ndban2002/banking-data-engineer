@@ -1,0 +1,815 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Validated batch Gold daily_merchant_performance served from native ClickHouse, with publication lineage & freshness from _publications.",
+  "editable": false,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "description": "Timestamp (UTC) when the current live ClickHouse table was atomically published via EXCHANGE TABLES.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "dateTimeAsIso"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^published_at_ms$/",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT toUnixTimestamp64Milli(created_at) AS published_at_ms FROM `${serving_db:raw}`.`_publications` WHERE target_table = 'daily_merchant_performance' AND status = 'published' ORDER BY created_at DESC LIMIT 1",
+          "refId": "A"
+        }
+      ],
+      "title": "Latest Publication (+07)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "description": "Row count verified against the Gold Iceberg _materializations ledger during publication.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 6,
+        "y": 0
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^published_rows$/",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT toInt64(row_count) AS published_rows FROM `${serving_db:raw}`.`_publications` WHERE target_table = 'daily_merchant_performance' AND status = 'published' ORDER BY created_at DESC LIMIT 1",
+          "refId": "A"
+        }
+      ],
+      "title": "Published Snapshot Rows",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "description": "Recent atomic publications recorded in _publications, linking ClickHouse live table UUIDs back to Gold Iceberg snapshot IDs.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": true
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 14,
+        "x": 10,
+        "y": 0
+      },
+      "id": 3,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT toString(created_at) AS `Published At (UTC)`, publish_id AS `Publish ID`, toString(source_snapshot_id) AS `Iceberg Snapshot ID`, source_run_id AS `Source Run ID`, toString(staging_uuid) AS `Live Table UUID`, toInt64(row_count) AS `Rows` FROM `${serving_db:raw}`.`_publications` WHERE target_table = 'daily_merchant_performance' AND status = 'published' ORDER BY created_at DESC LIMIT 5",
+          "refId": "A"
+        }
+      ],
+      "title": "Freshness & Publication Lineage (_publications)",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "currency:financial: VND:suffix"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 4
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^payment_amount_vnd$/",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT toInt64(coalesce(sum(payment_amount_vnd), 0)) AS payment_amount_vnd FROM `${serving_db:raw}`.`daily_merchant_performance` WHERE business_date BETWEEN toDate($__fromTime) AND toDate($__toTime)",
+          "refId": "A"
+        }
+      ],
+      "title": "Gross Payment",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              }
+            ]
+          },
+          "unit": "currency:financial: VND:suffix"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 4
+      },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^refund_amount_vnd$/",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT toInt64(coalesce(sum(refund_amount_vnd), 0)) AS refund_amount_vnd FROM `${serving_db:raw}`.`daily_merchant_performance` WHERE business_date BETWEEN toDate($__fromTime) AND toDate($__toTime)",
+          "refId": "A"
+        }
+      ],
+      "title": "Total Refunds",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "super-light-blue",
+                "value": 0
+              }
+            ]
+          },
+          "unit": "currency:financial: VND:suffix"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 4
+      },
+      "id": 6,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^net_amount_vnd$/",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT toInt64(coalesce(sum(net_amount_vnd), 0)) AS net_amount_vnd FROM `${serving_db:raw}`.`daily_merchant_performance` WHERE business_date BETWEEN toDate($__fromTime) AND toDate($__toTime)",
+          "refId": "A"
+        }
+      ],
+      "title": "Net Revenue (Payment − Refund)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 70
+              }
+            ]
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 4
+      },
+      "id": 7,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^payment_success_rate_pct$/",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT coalesce(round(100.0 * sum(payment_count) / nullIf(sum(payment_count + failed_payment_count), 0), 2), 0) AS payment_success_rate_pct FROM `${serving_db:raw}`.`daily_merchant_performance` WHERE business_date BETWEEN toDate($__fromTime) AND toDate($__toTime)",
+          "refId": "A"
+        }
+      ],
+      "title": "Payment Success Rate",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "description": "Vietnam business-date revenue, refunds, and net VND from validated batch Gold.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisLabel": "VND",
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "pointSize": 5,
+            "showPoints": "always",
+            "spanNulls": false
+          },
+          "decimals": 0,
+          "unit": "currency:financial: VND:suffix"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 13,
+        "x": 0,
+        "y": 8
+      },
+      "id": 8,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT toDateTime(business_date) AS time, toInt64(sum(payment_amount_vnd)) AS `Gross Payment`, toInt64(sum(net_amount_vnd)) AS `Net Revenue`, toInt64(sum(refund_amount_vnd)) AS `Refund Amount` FROM `${serving_db:raw}`.`daily_merchant_performance` WHERE business_date BETWEEN toDate($__fromTime) AND toDate($__toTime) GROUP BY business_date ORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Daily Revenue, Net & Refunds (VND)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "description": "Daily transaction counts grouped by outcome across all merchants (including __unattributed__ failed intents).",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisLabel": "Transactions",
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "pointSize": 4,
+            "showPoints": "never",
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "decimals": 0,
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 11,
+        "x": 13,
+        "y": 8
+      },
+      "id": 9,
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "rawSql": "SELECT toDateTime(business_date) AS time, toInt64(sum(payment_count)) AS `Succeeded Payments`, toInt64(sum(refund_count)) AS `Succeeded Refunds`, toInt64(sum(failed_payment_count + failed_refund_count)) AS `Failed Transactions`, toInt64(sum(pending_payment_count + pending_refund_count)) AS `Pending Transactions` FROM `${serving_db:raw}`.`daily_merchant_performance` WHERE business_date BETWEEN toDate($__fromTime) AND toDate($__toTime) GROUP BY business_date ORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Daily Transactions by Outcome",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "description": "Top 20 attributed merchants ranked by net VND in the selected date window.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(Gross Payment|Refund Amount|Net Revenue)$/"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currency:financial: VND:suffix"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(Payments|Refunds|Failed Payments)$/"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "locale"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Success Rate"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 13,
+        "x": 0,
+        "y": 17
+      },
+      "id": 10,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT merchant_id AS `Merchant ID`, countIf(payment_count > 0) AS `Active Days`, toInt64(sum(payment_count)) AS `Payments`, toInt64(sum(refund_count)) AS `Refunds`, toInt64(sum(failed_payment_count)) AS `Failed Payments`, round(100.0 * sum(payment_count) / nullIf(sum(payment_count + failed_payment_count), 0), 2) AS `Success Rate`, toInt64(sum(payment_amount_vnd)) AS `Gross Payment`, toInt64(sum(refund_amount_vnd)) AS `Refund Amount`, toInt64(sum(net_amount_vnd)) AS `Net Revenue` FROM `${serving_db:raw}`.`daily_merchant_performance` WHERE merchant_id != '__unattributed__' AND business_date BETWEEN toDate($__fromTime) AND toDate($__toTime) GROUP BY merchant_id ORDER BY `Net Revenue` DESC, `Merchant ID` ASC LIMIT 20",
+          "refId": "A"
+        }
+      ],
+      "title": "Top Merchants by Net Revenue",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "banking-clickhouse"
+      },
+      "description": "Platform daily breakdown with active merchants, total counts, VND totals, and distinct Silver _input_id count per business day.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(Gross Payment|Refund Amount|Net Revenue)$/"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currency:financial: VND:suffix"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^(Total Tx|Payments|Refunds|Failed Payments)$/"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "locale"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 11,
+        "x": 13,
+        "y": 17
+      },
+      "id": 11,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "banking-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "rawSql": "SELECT toString(business_date) AS `Business Date`, toInt64(countIf(merchant_id != '__unattributed__' AND payment_count > 0)) AS `Active Merchants`, toInt64(sum(transaction_count)) AS `Total Tx`, toInt64(sum(payment_count)) AS `Payments`, toInt64(sum(refund_count)) AS `Refunds`, toInt64(sum(failed_payment_count)) AS `Failed Payments`, toInt64(sum(payment_amount_vnd)) AS `Gross Payment`, toInt64(sum(refund_amount_vnd)) AS `Refund Amount`, toInt64(sum(net_amount_vnd)) AS `Net Revenue`, toInt64(uniqExact(_input_id)) AS `Input Versions` FROM `${serving_db:raw}`.`daily_merchant_performance` WHERE business_date BETWEEN toDate($__fromTime) AND toDate($__toTime) GROUP BY business_date ORDER BY business_date DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Daily Platform Breakdown & Input Lineage",
+      "type": "table"
+    }
+  ],
+  "preload": false,
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "banking",
+    "clickhouse",
+    "gold",
+    "m5"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "banking-clickhouse"
+        },
+        "definition": "SELECT DISTINCT database FROM system.tables WHERE name = 'daily_merchant_performance' AND database NOT LIKE 'serving_test_%' ORDER BY database DESC",
+        "hide": 0,
+        "includeAll": false,
+        "label": "Serving Database",
+        "multi": false,
+        "name": "serving_db",
+        "options": [],
+        "query": "SELECT DISTINCT database FROM system.tables WHERE name = 'daily_merchant_performance' AND database NOT LIKE 'serving_test_%' ORDER BY database DESC",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 0,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-90d",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "Asia/Ho_Chi_Minh",
+  "title": "Banking · Daily Merchant Performance (Batch Gold)",
+  "uid": "banking-daily-merchant-m5",
+  "version": 1,
+  "weekStart": ""
+}

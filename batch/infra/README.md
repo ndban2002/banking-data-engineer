@@ -13,7 +13,7 @@ docker compose up --build -d
 docker compose ps -a
 ```
 
-`create-warehouse` là job tạo bucket một lần: kết thúc với mã `0` là bình thường. MinIO console ở <http://localhost:9001>, Spark master UI ở <http://localhost:8080>, worker UI ở <http://localhost:8081>.
+`create-warehouse` là job tạo bucket một lần: kết thúc với mã `0` là bình thường. MinIO console ở <http://localhost:9001>, Spark master UI ở <http://localhost:8080>, worker UI ở <http://localhost:8081>, ClickHouse HTTP ở <http://localhost:8123>, Grafana dashboard ở <http://localhost:3001>.
 
 Các file trong `jobs/` được bind mount vào container. Sửa Python job không cần build image lại. Khi sửa Dockerfile hoặc template Spark đã được `COPY` vào image, chạy lại `docker compose up --build -d`.
 
@@ -426,6 +426,22 @@ docker compose exec -T spark-master sh -c 'cat > /tmp/test_clickhouse_publish_ru
 docker compose exec -T spark-master /opt/spark/bin/spark-submit \
   --master 'local[2]' /tmp/test_clickhouse_publish_runtime.py
 ```
+
+## Grafana — dashboard phục vụ phân tích
+
+Stack có Grafana **12.4.17** gắn với plugin chính thức `grafana-clickhouse-datasource@4.25.0` (cài đồng bộ qua `GF_PLUGINS_PREINSTALL_SYNC`). Container lắng nghe trên `127.0.0.1:3001` (đổi qua `GRAFANA_PORT` trong `.env`) để không xung đột với Dagster UI trên cổng `3000`. Chế độ xem ẩn danh (`Viewer`) được bật sẵn cho môi trường học local; tài khoản quản trị mặc định là `admin` / `banking123` (`GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`).
+
+Cấu hình provisioning tự động nạp từ `batch/infra/grafana/`:
+
+- Datasource [clickhouse.yaml](grafana/provisioning/datasources/clickhouse.yaml) (`uid: banking-clickhouse`) kết nối ClickHouse qua giao thức native TCP (`clickhouse:9000`).
+- Dashboard [daily_merchant_performance.json](grafana/dashboards/daily_merchant_performance.json) (`uid: banking-daily-merchant-m5`, trang chủ mặc định khi mở <http://127.0.0.1:3001>) có biến dropdown **`Serving Database` (`$serving_db`)** tự động quét các database ClickHouse đã có bảng `daily_merchant_performance` (bỏ qua các database tạm `serving_test_%`). Nhờ vậy có thể chuyển đổi tức thì giữa `serving`, `serving_lab` hay `serving_<namespace_suffix>` do Dagster publish.
+- Khoảng thời gian mặc định là `Last 90 days` theo múi giờ `Asia/Ho_Chi_Minh`. Dashboard hiển thị:
+  1. **Freshness & lineage** từ `<database>._publications`: thời điểm publish UTC mới nhất, `publish_id`, `source_snapshot_id` trên Iceberg, `source_run_id`, `live_uuid` và `row_count`.
+  2. **KPI tổng hợp** theo khoảng ngày đang chọn: Gross Payment, Total Refunds, Net Revenue (VND) và tỷ lệ thanh toán thành công (%).
+  3. **Biểu đồ chuỗi thời gian theo `business_date`**: doanh thu/hoàn tiền/net VND mỗi ngày và số lượng giao dịch theo kết quả (`SUCCEEDED`, `FAILED`, `PENDING`).
+  4. **Bảng Top 20 merchant theo Net VND** và **bảng đối soát nền tảng theo ngày** (kèm số phiên bản `_input_id` trên mỗi ngày nghiệp vụ).
+
+Nghiệm thu ngày 16/12/2026 qua API truy vấn `/api/ds/query` của Grafana trên `serving_m4_20261125_c814df6b`: datasource đạt `OK`, cả 11/11 panel trả kết quả khớp **0 VND** với ledger Gold (`240 dòng`, `12 ngày nghiệp vụ`, `20 merchant`, payment `4.046.349.000`, refund `105.230.000`, net `3.941.119.000 VND`, `publish_id = bccdd65280e244c492e5f714c4bfe1d7`).
 
 ## Kiểm thử code và nghiệm thu runtime
 
