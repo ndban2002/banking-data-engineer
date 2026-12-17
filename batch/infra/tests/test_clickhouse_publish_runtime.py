@@ -106,8 +106,8 @@ class ClickHousePublishRuntimeTests(unittest.TestCase):
         daily.write_run(self.spark, self.ledger, record)
         return record
 
-    def publish(self):
-        return self.pub.publish(self.spark, gold_namespace=self.gold_ns, ch=self.ch)
+    def publish(self, **kwargs):
+        return self.pub.publish(self.spark, gold_namespace=self.gold_ns, ch=self.ch, **kwargs)
 
     def live(self):
         rows = self.ch.rows(f"SELECT toString(business_date) AS d, merchant_id, toString(net_amount_vnd) AS net "
@@ -129,6 +129,8 @@ class ClickHousePublishRuntimeTests(unittest.TestCase):
                                      merchant_day(DAY_2, MERCHANT_A, refunds=1, refund_amount=40)])
         report = self.publish()
         self.assertEqual(report["status"], "published")
+        self.assertEqual(report["storage_policy"], "s3_cached")
+        self.assertEqual(self.pub.table_storage_policy(self.ch, daily.MART), "s3_cached")
         self.assertEqual(report["source_snapshot_id"], first["output_snapshot_id"])
         # Decimal(38,0) keeps the exact sum of two maximum BIGINT payments.
         self.assertEqual(report["totals"]["payment_amount_vnd"], str(MAX * 2))
@@ -138,8 +140,16 @@ class ClickHousePublishRuntimeTests(unittest.TestCase):
 
         again = self.publish()
         self.assertEqual(again["status"], "already_published")
+        self.assertEqual(again["storage_policy"], "s3_cached")
         self.assertEqual(again["live_uuid"], live_uuid)
         self.assertEqual(self.statuses(), ["prepared", "published"])
+
+        # Switching storage_policy atomically migrates the live table without changing snapshot data.
+        migrated = self.publish(storage_policy="default")
+        self.assertEqual((migrated["status"], migrated["storage_policy"]), ("published", "default"))
+        self.assertEqual(self.pub.table_storage_policy(self.ch, daily.MART), "default")
+        with self.assertRaisesRegex(ValueError, "not configured"):
+            self.publish(storage_policy="nonexistent_policy")
 
         self.complete_daily([merchant_day(DAY_2, MERCHANT_B, payments=1, payment_amount=70)])
         second = self.publish()

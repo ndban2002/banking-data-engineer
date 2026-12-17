@@ -21,7 +21,7 @@ from bronze_loader import identifier
 from gold_daily_merchant import MART, parse_business_date, resolve_date_range
 from gold_rollups import completed_daily_run
 from job_reporting import add_report_argument, emit_report
-from publish_clickhouse import ClickHouse, latest_manifest, publish, table_uuid
+from publish_clickhouse import ClickHouse, latest_manifest, publish, table_storage_policy, table_uuid
 
 
 def normalize_rows(rows: list[dict]) -> list[dict]:
@@ -164,17 +164,33 @@ def read_query_logs(ch: ClickHouse, query_ids: list[str]) -> dict:
     rows = ch.rows(
         "SELECT query_id, toInt64(query_duration_ms) AS duration_ms, "
         "toInt64(read_rows) AS read_rows, toInt64(read_bytes) AS read_bytes, "
-        "toInt64(memory_usage) AS memory_bytes "
+        "toInt64(memory_usage) AS memory_bytes, "
+        "toInt64(ProfileEvents['S3GetObject']) AS s3_get_requests, "
+        "toInt64(ProfileEvents['CachedReadBufferReadFromSourceBytes']) AS s3_source_bytes, "
+        "toInt64(ProfileEvents['CachedReadBufferReadFromCacheBytes']) AS ssd_cache_bytes "
         f"FROM system.query_log WHERE type = 'QueryFinish' AND query_id IN ({quoted})"
     )
     if not rows:
         return {}
-    durations = [int(r["duration_ms"]) for r in rows]
+    by_id = {row["query_id"]: row for row in rows}
+    ordered = [by_id[qid] for qid in query_ids if qid in by_id]
+    if not ordered:
+        return {}
+    cold_row = ordered[0]
+    warm_rows = ordered[1:] if len(ordered) > 1 else ordered
+    warm_durations = [int(r["duration_ms"]) for r in warm_rows]
     return {
-        "server_median_ms": round(statistics.median(durations), 2),
-        "read_rows": int(rows[-1]["read_rows"]),
-        "read_bytes": int(rows[-1]["read_bytes"]),
-        "peak_memory_bytes": max(int(r["memory_bytes"]) for r in rows),
+        "server_cold_ms": int(cold_row["duration_ms"]),
+        "server_median_ms": round(statistics.median(warm_durations), 2),
+        "read_rows": int(ordered[-1]["read_rows"]),
+        "read_bytes": int(ordered[-1]["read_bytes"]),
+        "peak_memory_bytes": max(int(r["memory_bytes"]) for r in ordered),
+        "cold_s3_get_requests": int(cold_row["s3_get_requests"]),
+        "cold_s3_source_bytes": int(cold_row["s3_source_bytes"]),
+        "cold_ssd_cache_bytes": int(cold_row["ssd_cache_bytes"]),
+        "warm_s3_get_requests": int(warm_rows[-1]["s3_get_requests"]),
+        "warm_s3_source_bytes": int(warm_rows[-1]["s3_source_bytes"]),
+        "warm_ssd_cache_bytes": int(warm_rows[-1]["ssd_cache_bytes"]),
     }
 
 
@@ -201,26 +217,41 @@ def storage_profile(spark, gold_table: str, snapshot: int | None, ch: ClickHouse
         "FROM system.parts WHERE database = {db:String} AND table = {t:String} AND active = 1",
         {"db": ch.database, "t": MART},
     )
+    disks = [row["disk_name"] for row in ch.rows(
+        "SELECT DISTINCT disk_name FROM system.parts WHERE database = {db:String} AND table = {t:String} "
+        "AND active = 1 ORDER BY disk_name",
+        {"db": ch.database, "t": MART},
+    )]
+    [cache_stats] = ch.rows(
+        "SELECT toInt64(count()) AS cached_segments, toInt64(coalesce(sum(size), 0)) AS cached_bytes "
+        "FROM system.filesystem_cache"
+    )
     return {
         "iceberg": iceberg_files,
-        "clickhouse": {key: int(value) for key, value in ch_parts.items()},
+        "clickhouse": {
+            "storage_policy": table_storage_policy(ch, MART),
+            "disks": disks,
+            **{key: int(value) for key, value in ch_parts.items()},
+            "filesystem_cache": {key: int(value) for key, value in cache_stats.items()},
+        },
     }
 
 
-def measure_publish_cost(spark, gold_namespace: str, base_ch: ClickHouse) -> dict:
+def measure_publish_cost(spark, gold_namespace: str, base_ch: ClickHouse, storage_policy: str) -> dict:
     scratch_db = f"serving_bench_{uuid.uuid4().hex[:16]}"
     scratch_ch = ClickHouse(base_ch.base.split("://")[1].split(":")[0],
                             int(base_ch.base.rsplit(":", 1)[1].rstrip("/")),
                             base_ch.user, base_ch.password, scratch_db)
     try:
         started = time.perf_counter()
-        first = publish(spark, gold_namespace=gold_namespace, ch=scratch_ch)
+        first = publish(spark, gold_namespace=gold_namespace, storage_policy=storage_policy, ch=scratch_ch)
         cold_publish_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         started = time.perf_counter()
-        noop = publish(spark, gold_namespace=gold_namespace, ch=scratch_ch)
+        noop = publish(spark, gold_namespace=gold_namespace, storage_policy=storage_policy, ch=scratch_ch)
         idempotent_check_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return {
+            "storage_policy": storage_policy,
             "full_publish_ms": cold_publish_ms,
             "noop_recheck_ms": idempotent_check_ms,
             "published_rows": first["row_count"],
@@ -282,6 +313,11 @@ def run_benchmark(spark, *, gold_namespace: str = "gold", clickhouse_database: s
             ch_times = []
             ch_qids = []
             ch_rows = None
+            live_policy = storage["clickhouse"]["storage_policy"]
+            if live_policy and live_policy != "default":
+                # Force iteration 0 to fetch directly from ClickHouse S3 (true cold miss),
+                # while iterations 1..N-1 read through the local SSD filesystem cache.
+                ch.execute("SYSTEM DROP FILESYSTEM CACHE")
             for _ in range(iterations):
                 qid = f"bench_{spec['name']}_{uuid.uuid4().hex}"
                 ch_qids.append(qid)
@@ -308,6 +344,8 @@ def run_benchmark(spark, *, gold_namespace: str = "gold", clickhouse_database: s
                 ),
             }
 
+        # Refresh storage profile after queries so filesystem_cache reflects warm cached bytes.
+        report_storage = storage_profile(spark, gold_table, snapshot, ch)
         report = {
             "gold_table": gold_table,
             "clickhouse_table": f"{ch.database}.{MART}",
@@ -326,12 +364,14 @@ def run_benchmark(spark, *, gold_namespace: str = "gold", clickhouse_database: s
                 "rows": int(distinct_stats["rows"]),
                 "business_days": int(distinct_stats["days"]),
                 "attributed_merchants": int(distinct_stats["merchants"]),
-                "storage": storage,
+                "storage": report_storage,
             },
             "queries": queries_report,
         }
         if measure_publish:
-            pub_cost = measure_publish_cost(spark, namespace, ch)
+            pub_cost = measure_publish_cost(
+                spark, namespace, ch, report_storage["clickhouse"]["storage_policy"] or "default"
+            )
             avg_saved_per_11_panel_load = sum(
                 q["spark_sql"]["warm_median_ms"] - q["clickhouse"]["warm_median_ms"]
                 for q in queries_report.values()

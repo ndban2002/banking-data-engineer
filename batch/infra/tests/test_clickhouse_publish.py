@@ -9,7 +9,11 @@ def test_mart_ddl_matches_gold_columns_and_sorting_key():
     assert "ORDER BY (business_date, merchant_id)" in ddl
     assert "`payment_amount_vnd` Decimal(38, 0)" in ddl
     assert "`payment_count` Int64" in ddl
+    assert "SETTINGS storage_policy" not in ddl
     assert list(pub.COLUMN_TYPES) == pub.COLUMNS
+
+    s3_ddl = pub.mart_ddl("serving", "daily_merchant_performance", "s3_cached")
+    assert s3_ddl.endswith("SETTINGS storage_policy = 's3_cached'")
 
 
 def test_clickhouse_settings_come_from_environment(monkeypatch):
@@ -29,6 +33,6 @@ def test_clickhouse_settings_come_from_environment(monkeypatch):
 
 def test_cli_rejects_unsafe_names_and_partitions():
     for argv in (["--gold-namespace", "gold;drop"], ["--clickhouse-database", "a b"],
-                 ["--write-partitions", "0"]):
+                 ["--storage-policy", "bad-policy;"], ["--write-partitions", "0"]):
         with pytest.raises(SystemExit):
             pub.main(argv)

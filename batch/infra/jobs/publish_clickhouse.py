@@ -24,6 +24,7 @@ from job_reporting import add_report_argument, emit_report
 
 
 MANIFEST = "_publications"
+DEFAULT_STORAGE_POLICY = "s3_cached"
 LINEAGE = ["_input_id", "_source_snapshots"]
 COLUMNS = KEYS + METRICS + LINEAGE
 # ClickHouse types of the published mart. Lineage strings are kept on every row.
@@ -71,11 +72,28 @@ class ClickHouse:
         return json.loads(self.execute(query + " FORMAT JSON", params))["data"]
 
 
-def mart_ddl(database: str, table: str) -> str:
+def mart_ddl(database: str, table: str, storage_policy: str = "default") -> str:
+    policy = identifier(storage_policy)
     columns = ",\n  ".join(f"`{name}` {COLUMN_TYPES[name]}" for name in COLUMNS)
     # The sorting key is a starting hypothesis to measure; it does not enforce uniqueness.
-    return (f"CREATE TABLE `{database}`.`{table}` (\n  {columns}\n) ENGINE = MergeTree\n"
-            f"ORDER BY (business_date, merchant_id)")
+    ddl = (f"CREATE TABLE `{database}`.`{table}` (\n  {columns}\n) ENGINE = MergeTree\n"
+           f"ORDER BY (business_date, merchant_id)")
+    return ddl if policy == "default" else f"{ddl}\nSETTINGS storage_policy = '{policy}'"
+
+
+def ensure_storage_policy(ch: ClickHouse, storage_policy: str) -> str:
+    policy = identifier(storage_policy)
+    rows = ch.rows("SELECT 1 AS ok FROM system.storage_policies WHERE policy_name = {p:String} LIMIT 1",
+                   {"p": policy})
+    if not rows:
+        raise ValueError(f"ClickHouse storage policy '{policy}' is not configured")
+    return policy
+
+
+def table_storage_policy(ch: ClickHouse, table: str) -> str | None:
+    rows = ch.rows("SELECT storage_policy FROM system.tables WHERE database = {db:String} "
+                   "AND name = {t:String}", {"db": ch.database, "t": table})
+    return rows[0]["storage_policy"] if rows else None
 
 
 def ensure_serving(ch: ClickHouse) -> None:
@@ -203,10 +221,12 @@ def exchange(ch: ClickHouse, staging: str, target: str) -> None:
 
 
 def publish(spark, *, gold_namespace: str = "gold", clickhouse_database: str = "serving",
-            write_partitions: int = 1, ch: ClickHouse | None = None) -> dict:
+            storage_policy: str = DEFAULT_STORAGE_POLICY, write_partitions: int = 1,
+            ch: ClickHouse | None = None) -> dict:
     from pyspark import StorageLevel
 
     namespace = identifier(gold_namespace)
+    policy = identifier(storage_policy)
     if write_partitions < 1:
         raise ValueError("write_partitions must be positive")
     ch = ch or ClickHouse.from_env(clickhouse_database)
@@ -217,6 +237,7 @@ def publish(spark, *, gold_namespace: str = "gold", clickhouse_database: str = "
     ledger = json.loads(run["reconciliation"])
 
     ensure_serving(ch)
+    ensure_storage_policy(ch, policy)
     recovery = recover(ch, target)
     live = table_uuid(ch, target)
     current = latest_manifest(ch, target, "published")
@@ -227,10 +248,12 @@ def publish(spark, *, gold_namespace: str = "gold", clickhouse_database: str = "
             raise ValueError("live ClickHouse table changed outside the publisher; inspect it before retrying")
         if table_columns(ch, target) != expected_columns(ch):
             raise ValueError("live ClickHouse table schema differs from the publisher schema")
-        if current["source_snapshot_id"] == (None if snapshot is None else str(snapshot)):
+        if (current["source_snapshot_id"] == (None if snapshot is None else str(snapshot))
+                and table_storage_policy(ch, target) == policy):
             return {"status": "already_published", "recovery": recovery, "publish_id": current["publish_id"],
-                    "target_table": f"{ch.database}.{target}", "source_run_id": current["source_run_id"],
-                    "source_snapshot_id": snapshot, "live_uuid": live, "row_count": int(current["row_count"])}
+                    "target_table": f"{ch.database}.{target}", "storage_policy": policy,
+                    "source_run_id": current["source_run_id"], "source_snapshot_id": snapshot,
+                    "live_uuid": live, "row_count": int(current["row_count"])}
 
     daily = None
     try:
@@ -244,7 +267,7 @@ def publish(spark, *, gold_namespace: str = "gold", clickhouse_database: str = "
 
         publish_id = uuid.uuid4().hex
         staging = f"{target}__staging_{publish_id[:12]}"
-        ch.execute(mart_ddl(ch.database, staging))
+        ch.execute(mart_ddl(ch.database, staging, policy))
         write_staging(spark, daily, ch, staging, write_partitions)
         check_staging(ch, staging, row_count, totals)
         compare_rows(spark, daily, ch, staging)
@@ -255,7 +278,7 @@ def publish(spark, *, gold_namespace: str = "gold", clickhouse_database: str = "
         # Durable intent first: a crash after the swap is then recognised by the live UUID.
         record(ch, entry, "prepared")
         if live is None:
-            ch.execute(mart_ddl(ch.database, target).replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+            ch.execute(mart_ddl(ch.database, target, policy).replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
         exchange(ch, staging, target)
         if table_uuid(ch, target) != entry["staging_uuid"]:
             raise ValueError("EXCHANGE TABLES did not install the verified staging table")
@@ -264,9 +287,9 @@ def publish(spark, *, gold_namespace: str = "gold", clickhouse_database: str = "
         if previous is not None:
             drop_if_uuid(ch, staging, previous)
         return {"status": "published", "recovery": recovery, "publish_id": publish_id,
-                "target_table": f"{ch.database}.{target}", "source_run_id": run["run_id"],
-                "source_snapshot_id": snapshot, "live_uuid": entry["staging_uuid"],
-                "row_count": row_count, "totals": totals}
+                "target_table": f"{ch.database}.{target}", "storage_policy": policy,
+                "source_run_id": run["run_id"], "source_snapshot_id": snapshot,
+                "live_uuid": entry["staging_uuid"], "row_count": row_count, "totals": totals}
     finally:
         if daily is not None:
             daily.unpersist()
@@ -276,6 +299,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gold-namespace", default="gold")
     parser.add_argument("--clickhouse-database", default=os.environ.get("CLICKHOUSE_DB", "serving"))
+    parser.add_argument("--storage-policy", default=os.environ.get("CLICKHOUSE_STORAGE_POLICY", DEFAULT_STORAGE_POLICY),
+                        help="ClickHouse MergeTree storage_policy (e.g. s3_cached or default)")
     parser.add_argument("--write-partitions", type=int, default=1,
                         help="Spark partitions writing staging; each one sends separate inserts")
     add_report_argument(parser)
@@ -283,6 +308,7 @@ def main(argv=None):
     try:
         identifier(args.gold_namespace)
         identifier(args.clickhouse_database)
+        identifier(args.storage_policy)
     except ValueError as exc:
         parser.error(str(exc))
     if args.write_partitions < 1:
@@ -292,7 +318,7 @@ def main(argv=None):
     spark = SparkSession.builder.appName("bank-sim-clickhouse-publish").getOrCreate()
     try:
         report = publish(spark, gold_namespace=args.gold_namespace, clickhouse_database=args.clickhouse_database,
-                         write_partitions=args.write_partitions)
+                         storage_policy=args.storage_policy, write_partitions=args.write_partitions)
         emit_report(report, orchestration=args.orchestration_report)
     finally:
         spark.stop()

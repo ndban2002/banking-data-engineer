@@ -125,8 +125,10 @@ class FakeSpark:
         if script == PUBLISH_CLICKHOUSE:
             assert args[args.index("--gold-namespace") + 1] == "gold_test"
             database = args[args.index("--clickhouse-database") + 1]
+            policy = args[args.index("--storage-policy") + 1]
             report = {
                 "status": "already_published" if self.already_published else "published",
+                "storage_policy": policy,
                 "recovery": None,
                 "publish_id": "publish-1",
                 "target_table": f"{database}.daily_merchant_performance",
@@ -246,6 +248,7 @@ def test_complete_batch_only_builds_gold_marts_after_daily_gold(fake_spark):
     }
     assert SERVING_KEY in assets
     assert assets[SERVING_KEY]["table"].value == "serving_test.daily_merchant_performance"
+    assert assets[SERVING_KEY]["storage_policy"].value == "s3_cached"
     assert assets[SERVING_KEY]["source_snapshot_id"].value == "9007199254740999"
 
     fake_spark.quality_failed = True

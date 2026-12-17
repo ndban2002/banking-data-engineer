@@ -119,6 +119,7 @@ def serving_metadata(report: dict) -> dict:
     metadata = {
         "table": report["target_table"],
         "status": report["status"],
+        "storage_policy": report.get("storage_policy", "default"),
         "publish_id": report["publish_id"],
         "source_run_id": report["source_run_id"],
         "source_snapshot_id": snapshot_id(report["source_snapshot_id"]),
@@ -235,6 +236,7 @@ def serving_daily_merchant_performance(context: dg.AssetExecutionContext, spark:
     report = spark.submit(
         context, "publish_clickhouse.py", "--gold-namespace", spark.namespace("gold"),
         "--clickhouse-database", spark.serving_database(),
+        "--storage-policy", spark.clickhouse_storage_policy,
     )
     return dg.MaterializeResult(metadata=serving_metadata(report))
 
@@ -285,6 +287,7 @@ defs = dg.Definitions(
         load_mode=os.environ.get("BANKING_LOAD_MODE", "full"),
         overlap_minutes=int(os.environ.get("BANKING_OVERLAP_MINUTES", "5")),
         clickhouse_database=os.environ.get("BANKING_CLICKHOUSE_DATABASE") or None,
+        clickhouse_storage_policy=os.environ.get("BANKING_CLICKHOUSE_STORAGE_POLICY", "s3_cached"),
     )},
     executor=dg.in_process_executor,
 )

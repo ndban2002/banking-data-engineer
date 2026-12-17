@@ -79,10 +79,25 @@ Chuỗi mẫu 7 lượt chạy (`ms`):
 
 Đo bằng `--measure-publish` trên một database ClickHouse tạm độc lập (tự động dọn bằng `DROP DATABASE ... SYNC` sau khi đo):
 
-| Thao tác | Thời gian trong Spark session ấm | Thời gian qua `spark-submit` từ Dagster | Nội dung thực hiện |
-| --- | --- | --- | --- |
-| **Publish snapshot mới (`published`)** | **`3,419.95 ms` (~3.42 s)** | **`~16.35 s`** | Đọc snapshot Iceberg → ghi JDBC staging → kiểm tra count/grain/tổng tiền trên ClickHouse → đọc ngược JDBC đối chiếu `exceptAll` từng dòng → ghi manifest `prepared` → `EXCHANGE TABLES` → ghi `published` & xóa bản cũ |
-| **Kiểm tra trùng (`already_published`)** | **`258.47 ms` (~0.26 s)** | **`~6.93 s`** | Đối chiếu `_materializations` với `_publications` và `UUID` bảng live, thoát sớm không tạo staging |
+| Thao tác | Local SSD (`default`) | S3 + SSD Cache (`s3_cached`) | Thời gian qua `spark-submit` từ Dagster | Nội dung thực hiện |
+| --- | --- | --- | --- | --- |
+| **Publish snapshot mới (`published`)** | **`3,419.95 ms` (~3.42 s)** | **`2,741.45 ms` (~2.74 s)** | **`~12.19–16.35 s`** | Đọc snapshot Iceberg → ghi JDBC staging → kiểm tra count/grain/tổng tiền trên ClickHouse → đọc ngược JDBC đối chiếu `exceptAll` từng dòng → ghi manifest `prepared` → `EXCHANGE TABLES` → ghi `published` & xóa bản cũ |
+| **Kiểm tra trùng (`already_published`)** | **`258.47 ms` (~0.26 s)** | **`270.54 ms` (~0.27 s)** | **`~6.93–7.08 s`** | Đối chiếu `_materializations` với `_publications`, `storage_policy` và `UUID` bảng live, thoát sớm không tạo staging |
+
+### 3.4 Thực nghiệm Nấc thang 2: ClickHouse S3 (`clickhouse-s3`) + Local SSD Cache (`s3_cached`, đo ngày 17/12/2026)
+
+Khi bảng `serving_m4_20261125_c814df6b.daily_merchant_performance` chuyển sang `SETTINGS storage_policy = 's3_cached'` (`publish_id = 54af124e19b341d4aa711d3e3d6af092`, lưu data part trên service S3 riêng `clickhouse-s3` bucket `clickhouse-serving`, bọc ngoài bởi `2 GiB` write-through cache tại `/var/lib/clickhouse/caches/s3_cache/`), script tự động chạy `SYSTEM DROP FILESYSTEM CACHE` ngay trước lượt 1 của mỗi truy vấn để đo tách bạch **Cold S3 Miss** và **Warm SSD Cache Hit** qua `ProfileEvents` trong `system.query_log`:
+
+| Truy vấn | Cold S3 Miss (`SYSTEM DROP FILESYSTEM CACHE`) | Cold S3 I/O (`S3GetObject` / `FromSourceBytes`) | Warm SSD Cache Hit (median lượt 2–7) | Warm I/O (`S3GetObject` / `FromSource` / `FromCache`) | So với Spark SQL Warm |
+| --- | --- | --- | --- | --- | --- |
+| **`count_sum`** | `9.23 ms` *(server `8 ms`)* | `1 GET` / `8,678 B` từ S3 | **`2.19 ms`** *(server `1.0 ms`)* | **`0 GET`** / **`0 B` S3** / `8,508 B` SSD Cache | **102.9×** (`225.25 ms`) |
+| **`top_merchants`** | `11.41 ms` *(server `10 ms`)* | `1 GET` / `8,678 B` từ S3 | **`3.02 ms`** *(server `2.0 ms`)* | **`0 GET`** / **`0 B` S3** / `8,508 B` SSD Cache | **83.7×** (`252.74 ms`) |
+| **`date_range`** | `12.99 ms` *(server `12 ms`)* | `1 GET` / `8,678 B` từ S3 | **`3.65 ms`** *(server `2.5 ms`)* | **`0 GET`** / **`0 B` S3** / `9,678 B` SSD Cache | **67.8×** (`247.53 ms`) |
+
+- **Kiểm chứng cơ chế hoạt động:**
+  1. Ở lượt đọc lạnh ngay sau khi xóa cache, ClickHouse phát đúng `1` request `S3GetObject` kéo `8,678 B` (compact MergeTree data part) từ `clickhouse-s3`, khiến server time tăng lên **`8–12 ms`** (chậm hơn ~4×–6× so với đọc ổ cứng local thuần túy `1–2 ms`; trên mạng Cloud S3 thực tế có thể lên tới `30–100 ms`).
+  2. Ngay từ lượt thứ 2 trở đi, `S3GetObject = 0` và `CachedReadBufferReadFromSourceBytes = 0 B`: 100% byte dữ liệu được phục vụ trực tiếp từ ổ SSD cache local, kéo server time tụt về lại **`1.0–2.5 ms`** (`2.19–3.65 ms` tính cả HTTP) — tương đương tốc độ ổ đĩa local thuần túy nhưng dung lượng lưu trữ bền vững mở rộng theo S3.
+  3. Trong vận hành thực tế, nhờ bật `cache_on_write_operations = 1` và `enable_filesystem_cache_on_write_operations = 1`, dữ liệu được ghi vào SSD cache ngay lúc Spark JDBC nạp bảng `staging`, nên kể cả lượt truy vấn đầu tiên trên Grafana ngay sau khi `EXCHANGE TABLES` cũng đạt trạng thái Warm SSD Cache (`0` S3 GET).
 
 ---
 

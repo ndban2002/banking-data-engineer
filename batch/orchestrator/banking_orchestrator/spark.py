@@ -50,6 +50,7 @@ class SparkJobs(dg.ConfigurableResource):
     load_mode: Literal["full", "incremental"] = "full"
     overlap_minutes: int = Field(default=5, ge=0, le=525600)
     clickhouse_database: Optional[str] = None
+    clickhouse_storage_policy: str = "s3_cached"
     compose_directory: str = str(INFRA_DIRECTORY)
 
     @field_validator("namespace_suffix")
@@ -65,6 +66,13 @@ class SparkJobs(dg.ConfigurableResource):
         if database is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", database):
             raise ValueError("ClickHouse database must be a simple SQL identifier (at most 63 characters).")
         return database
+
+    @field_validator("clickhouse_storage_policy")
+    @classmethod
+    def validate_clickhouse_storage_policy(cls, policy: str) -> str:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", policy):
+            raise ValueError("ClickHouse storage policy must be a simple SQL identifier (at most 63 characters).")
+        return policy
 
     def namespace(self, layer: str) -> str:
         return f"{layer}_{self.namespace_suffix}"

@@ -13,7 +13,7 @@ docker compose up --build -d
 docker compose ps -a
 ```
 
-`create-warehouse` là job tạo bucket một lần: kết thúc với mã `0` là bình thường. MinIO console ở <http://localhost:9001>, Spark master UI ở <http://localhost:8080>, worker UI ở <http://localhost:8081>, ClickHouse HTTP ở <http://localhost:8123>, Grafana dashboard ở <http://localhost:3001>.
+`create-warehouse` và `create-clickhouse-bucket` là các job khởi tạo bucket một lần: kết thúc với mã `0` là bình thường. MinIO Lakehouse console ở <http://localhost:9001>, ClickHouse S3 console riêng ở <http://localhost:9003>, Spark master UI ở <http://localhost:8080>, worker UI ở <http://localhost:8081>, ClickHouse HTTP ở <http://localhost:8123>, Grafana dashboard ở <http://localhost:3001>.
 
 Các file trong `jobs/` được bind mount vào container. Sửa Python job không cần build image lại. Khi sửa Dockerfile hoặc template Spark đã được `COPY` vào image, chạy lại `docker compose up --build -d`.
 
@@ -386,15 +386,15 @@ ORDER BY transaction_rank;
 
 ## ClickHouse — phục vụ daily merchant
 
-Stack có ClickHouse **25.8.33.6** (dòng LTS) một node. Dữ liệu nằm trong volume `clickhouse-data`, HTTP ở cổng `127.0.0.1:8123`, native ở `127.0.0.1:9004`. User và mật khẩu lab đặt bằng `CLICKHOUSE_USER` và `CLICKHOUSE_PASSWORD` trong `.env`. Image Spark có thêm ClickHouse JDBC **0.9.9**. Sau khi pull thay đổi này, chạy `docker compose up --build -d` để build lại image.
+Stack có ClickHouse **25.8.33.6** (dòng LTS) một node kèm một object storage S3 riêng biệt `clickhouse-s3` (API `127.0.0.1:9002`, Console `127.0.0.1:9003`, bucket `clickhouse-serving`, tách rời hoàn toàn khỏi MinIO `warehouse` của Iceberg). ClickHouse cấu hình sẵn Storage Policy **`s3_cached`** trong [storage.xml](clickhouse/config.d/storage.xml) và [cache_profile.xml](clickhouse/users.d/cache_profile.xml): các part định dạng `MergeTree` được lưu bền vững trên `clickhouse-s3` và đệm qua lớp write-through SSD cache `2 GiB` tại `/var/lib/clickhouse/caches/s3_cache/` trong volume `clickhouse-data`. HTTP ở cổng `127.0.0.1:8123`, native ở `127.0.0.1:9004`. User và mật khẩu lab đặt bằng `CLICKHOUSE_USER` và `CLICKHOUSE_PASSWORD` trong `.env`. Image Spark có thêm ClickHouse JDBC **0.9.9**. Sau khi pull thay đổi này, chạy `docker compose up --build -d`.
 
-[publish_clickhouse.py](jobs/publish_clickhouse.py) đẩy run daily Gold đã hoàn thành mới nhất sang bảng native `<database>.daily_merchant_performance`:
+[publish_clickhouse.py](jobs/publish_clickhouse.py) đẩy run daily Gold đã hoàn thành mới nhất sang bảng native `<database>.daily_merchant_performance` (mặc định `--storage-policy s3_cached`, có thể chọn `default` nếu muốn ghi thuần đĩa local):
 
 ```bash
 docker compose exec -T spark-master /opt/spark/bin/spark-submit \
   --master spark://spark-master:7077 \
   /opt/spark/work-dir/jobs/publish_clickhouse.py \
-  --gold-namespace gold --clickhouse-database serving
+  --gold-namespace gold --clickhouse-database serving --storage-policy s3_cached
 ```
 
 Trình tự một lần publish:

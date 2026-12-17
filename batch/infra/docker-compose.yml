@@ -82,6 +82,7 @@ services:
       CLICKHOUSE_HTTP_PORT: "8123"
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-banking}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-banking123}
+      CLICKHOUSE_STORAGE_POLICY: ${CLICKHOUSE_STORAGE_POLICY:-s3_cached}
     command:
       - /bin/bash
       - -lc
@@ -136,14 +137,49 @@ services:
       - "127.0.0.1:${SPARK_WORKER_UI_PORT:-8081}:8081"
     networks: [lakehouse]
 
+  clickhouse-s3:
+    # Dedicated S3-compatible object store for ClickHouse MergeTree parts, isolated from Lakehouse MinIO.
+    image: cgr.dev/chainguard/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${CLICKHOUSE_S3_USER:-chminioadmin}
+      MINIO_ROOT_PASSWORD: ${CLICKHOUSE_S3_PASSWORD:-chminioadmin123}
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_S3_API_PORT:-9002}:9000"
+      - "127.0.0.1:${CLICKHOUSE_S3_CONSOLE_PORT:-9003}:9001"
+    volumes:
+      - clickhouse-s3-data:/data
+    networks: [lakehouse]
+
+  create-clickhouse-bucket:
+    image: cgr.dev/chainguard/minio-client:latest-dev
+    depends_on:
+      - clickhouse-s3
+    environment:
+      CLICKHOUSE_S3_USER: ${CLICKHOUSE_S3_USER:-chminioadmin}
+      CLICKHOUSE_S3_PASSWORD: ${CLICKHOUSE_S3_PASSWORD:-chminioadmin123}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        until mc alias set chs3 http://clickhouse-s3:9000 "$${CLICKHOUSE_S3_USER}" "$${CLICKHOUSE_S3_PASSWORD}" >/dev/null 2>&1; do sleep 2; done;
+        until mc ready chs3 >/dev/null 2>&1; do sleep 2; done;
+        mc mb --ignore-existing chs3/clickhouse-serving
+    networks: [lakehouse]
+
   clickhouse:
     # 25.8 is an LTS line; the full patch version is pinned for reproducible runs.
     image: clickhouse/clickhouse-server:25.8.33.6
+    depends_on:
+      create-clickhouse-bucket:
+        condition: service_completed_successfully
     environment:
       CLICKHOUSE_DB: ${CLICKHOUSE_DB:-serving}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-banking}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-banking123}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "0"
+      CLICKHOUSE_S3_ENDPOINT: ${CLICKHOUSE_S3_ENDPOINT:-http://clickhouse-s3:9000/clickhouse-serving/data/}
+      CLICKHOUSE_S3_ACCESS_KEY: ${CLICKHOUSE_S3_USER:-chminioadmin}
+      CLICKHOUSE_S3_SECRET_KEY: ${CLICKHOUSE_S3_PASSWORD:-chminioadmin123}
     ulimits:
       nofile:
         soft: 262144
@@ -158,6 +194,8 @@ services:
       - "127.0.0.1:${CLICKHOUSE_NATIVE_PORT:-9004}:9000"
     volumes:
       - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/config.d/storage.xml:/etc/clickhouse-server/config.d/storage.xml:ro
+      - ./clickhouse/users.d/cache_profile.xml:/etc/clickhouse-server/users.d/cache_profile.xml:ro
     networks: [lakehouse]
 
   grafana:
@@ -194,6 +232,7 @@ volumes:
   minio-data:
   iceberg-catalog:
   clickhouse-data:
+  clickhouse-s3-data:
   grafana-data:
 
 networks:

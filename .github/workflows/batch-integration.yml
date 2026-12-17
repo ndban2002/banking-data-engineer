@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Start MinIO, Iceberg REST, Spark, ClickHouse and Grafana
+      - name: Start MinIO, Iceberg REST, Spark, ClickHouse S3, ClickHouse and Grafana
         run: docker compose up --build -d
       - name: Wait for the Iceberg REST catalog
         run: |
