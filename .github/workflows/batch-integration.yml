@@ -100,10 +100,12 @@ jobs:
             -f /opt/spark/work-dir/bronze-smoke-test.sql
       - name: Copy runtime tests into the Spark container
         run: |
-          for test in silver gold gold_rollups gold_monthly_top clickhouse_publish; do
+          for test in landing_bronze silver gold gold_rollups gold_monthly_top clickhouse_publish; do
             docker compose exec -T spark-master sh -c "cat > /tmp/test_${test}_runtime.py" \
               < "tests/test_${test}_runtime.py"
           done
+      - name: Raw S3 Landing to Bronze/Silver/Gold runtime tests
+        run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_landing_bronze_runtime.py
       - name: Silver runtime tests
         run: docker compose exec -T spark-master /opt/spark/bin/spark-submit --master 'local[2]' /tmp/test_silver_runtime.py
       - name: Gold daily merchant and date backfill runtime tests

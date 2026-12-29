@@ -76,9 +76,35 @@ def test_error_details_are_opt_in_and_limited_to_exception_lines(monkeypatch):
 
 def test_serving_database_defaults_to_suffix_and_validates_override():
     assert spark.SparkJobs(namespace_suffix="lab_1").serving_database() == "serving_lab_1"
+    assert spark.SparkJobs(namespace_suffix="lab_1").landing_bucket == "landing"
+    assert spark.SparkJobs(namespace_suffix="lab_1").namespace("landing") == "landing_lab_1"
     assert spark.SparkJobs(namespace_suffix="lab_1").clickhouse_storage_policy == "s3_cached"
     assert spark.SparkJobs(namespace_suffix="lab_1", clickhouse_database="serving_live").serving_database() == "serving_live"
     with pytest.raises(Exception):
         spark.SparkJobs(clickhouse_database="bad-db;")
     with pytest.raises(Exception):
         spark.SparkJobs(clickhouse_storage_policy="bad-policy;")
+    with pytest.raises(Exception):
+        spark.SparkJobs(landing_bucket="BAD_BUCKET!")
+
+
+def test_extract_landing_runs_python_extractor_without_docker(monkeypatch):
+    captured = {}
+
+    def run(command, **kwargs):
+        captured["command"] = command
+        assert command[0] == spark.sys.executable
+        assert command[1].endswith("landing_extractor.py")
+        assert command[-1] == "--orchestration-report"
+        return CompletedProcess(command, 0, 'BANKING_SPARK_REPORT={"batch_id": "b-1", "row_count": 5}\n')
+
+    monkeypatch.setattr(spark.subprocess, "run", run)
+    with dg.build_op_context() as context:
+        res = spark.SparkJobs(namespace_suffix="lab_2", landing_bucket="landing-raw").extract_landing(
+            context, "transactions", mode="incremental", overlap_minutes=10,
+        )
+    assert res == {"batch_id": "b-1", "row_count": 5}
+    cmd = captured["command"]
+    assert cmd[cmd.index("--landing-bucket") + 1] == "landing-raw"
+    assert cmd[cmd.index("--landing-prefix") + 1] == "landing_lab_2"
+    assert cmd[cmd.index("--overlap-minutes") + 1] == "10"

@@ -9,13 +9,16 @@ Cập nhật **17/12/2026**. Mã trên `main` đã hoàn thành trọn vẹn hai
 Dự án học data engineering qua dữ liệu giao dịch ngân hàng mô phỏng, ưu tiên tính đúng đắn tiền tệ (`0 VND` sai lệch), truy vết lineage theo snapshot, chạy lại an toàn sau sự cố (idempotency & crash recovery) và đánh đổi kiến trúc có đo lường.
 
 ```text
-Đã vận hành (M0–M5 · Batch & Analytical Serving)
-PostgreSQL simulator ──► Spark batch ──► Iceberg Bronze ──► Silver ──► Gold
-                                                                        │
-                         Dagster OSS điều phối 13 assets,               ▼
+Đã vận hành (M0–M5 + Raw S3 Landing · Batch & Analytical Serving)
+PostgreSQL simulator ──[Python EL]──► Raw S3 Landing (s3://landing, Parquet + _manifest.json)
+                                         │
+                                         ▼ (Spark S3A, 0 live PG dependency)
+                                      Iceberg Bronze ──► Silver ──► Gold
+                                                                     │
+                         Dagster OSS điều phối 17 assets,            ▼
                          blocking quality gate & backfill    Spark JDBC staging + check
-                         Iceberg REST Catalog + MinIO                   │
-                                                                        ▼
+                         Iceberg REST Catalog + MinIO                │
+                                                                     ▼
                          Grafana (:3001) ◄── native MergeTree (EXCHANGE TABLES) ClickHouse (:8123/:9004)
 
 Mốc tiếp theo (M6 · CDC & Recoverable Streaming)

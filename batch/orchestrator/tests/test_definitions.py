@@ -13,6 +13,7 @@ TABLES = {
     "accounts": "dim_accounts",
     "transactions": "fact_transactions",
 }
+LANDING_CALLS = [f"extract_landing:{table}" for table in TABLES]
 BRONZE_SCRIPTS = [f"load_{table}_bronze.py" for table in TABLES]
 SILVER_LOADER = "silver_loader.py"
 SILVER_GATE = "silver_quality.py"
@@ -37,6 +38,7 @@ QUALITY_CHECKS = (
 class FakeSpark:
     def __init__(self):
         self.calls = []
+        self.bronze_failed = False
         self.quality_failed = False
         self.already_published = False
         self.snapshots = {
@@ -49,17 +51,40 @@ class FakeSpark:
             "net_amount_vnd": "12345678901234563890",
         }
 
+    def extract_landing(self, context, table, *, mode, overlap_minutes=None):
+        self.calls.append((f"extract_landing:{table}", (mode, overlap_minutes)))
+        if table in ("customers", "merchants"):
+            assert mode == "full"
+        return {
+            "batch_id": f"batch-{table}",
+            "mode": mode,
+            "row_count": 1,
+            "watermark": None if table in ("customers", "merchants") else "2026-11-10T00:00:00.000000+00:00",
+            "bucket": "landing",
+            "landing_prefix": "landing_test",
+            "data_key": f"landing_test/{table}/batches/dt=2026-11-10/b1/data.parquet",
+            "manifest_key": f"landing_test/{table}/batches/dt=2026-11-10/b1/_manifest.json",
+            "data_sha256": "0" * 64,
+        }
+
     def submit(self, context, script, *args, allow_quality_failure=False):
         self.calls.append((script, args))
         if script in BRONZE_SCRIPTS:
+            assert args[args.index("--source-type") + 1] == "landing"
+            assert args[args.index("--landing-bucket") + 1] == "landing"
+            assert args[args.index("--landing-prefix") + 1] == "landing_test"
             assert args[args.index("--namespace") + 1] == "bronze_test"
+            if self.bronze_failed:
+                raise dg.Failure("Simulated Spark crash during Bronze load")
             table = script.removeprefix("load_").removesuffix("_bronze.py")
             return {
+                "status": "loaded",
+                "batches_loaded": 1,
                 "target_table": f"lakehouse.bronze_test.{table}",
                 "batch_id": f"batch-{table}",
                 "snapshot_id": BRONZE_SCRIPTS.index(script) + 1,
                 "row_count": 1,
-                "mode": args[args.index("--mode") + 1],
+                "mode": "full",
                 "watermark": None,
             }
         if script == SILVER_LOADER:
@@ -161,7 +186,11 @@ def fake_spark(monkeypatch):
     def submit(resource, *args, **kwargs):
         return runner.submit(*args, **kwargs)
 
+    def extract_landing(resource, *args, **kwargs):
+        return runner.extract_landing(*args, **kwargs)
+
     monkeypatch.setattr(SparkJobs, "submit", submit)
+    monkeypatch.setattr(SparkJobs, "extract_landing", extract_landing)
     return runner
 
 
@@ -172,27 +201,61 @@ def materializations(result):
     }
 
 
-def test_daily_materializes_all_assets_after_the_silver_gate(fake_spark):
+def test_daily_extracts_landing_then_materializes_bronze_silver_and_gold(fake_spark):
     dg.Definitions.validate_loadable(defs)
     job = defs.resolve_job_def("banking_daily")
     result = job.execute_in_process(run_config=RUN_CONFIG)
 
     assert result.success
     assert [script for script, _ in fake_spark.calls] == [
-        *BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE, DAILY_GOLD,
+        *LANDING_CALLS, *BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE, DAILY_GOLD,
     ]
     assets = materializations(result)
     assert set(assets) == {
+        *(("landing", table) for table in TABLES),
         *(("bronze", table) for table in TABLES),
         *(("silver", table) for table in TABLES.values()),
         DAILY_KEY,
     }
+    assert assets[("landing", "customers")]["batch_id"].value == "batch-customers"
     assert assets[("bronze", "customers")]["batch_id"].value == "batch-customers"
     assert assets[DAILY_KEY]["row_count"].value == 1
     assert assets[DAILY_KEY]["snapshot_id"].value == "9007199254740999"
     [check] = result.get_asset_check_evaluations()
     assert check.check_name == "silver_quality"
     assert check.passed
+
+
+def test_spark_crash_in_bronze_preserves_landing_and_recovers_without_reextracting(fake_spark):
+    fake_spark.bronze_failed = True
+    daily = defs.resolve_job_def("banking_daily")
+    failed = daily.execute_in_process(run_config=RUN_CONFIG, raise_on_error=False)
+
+    assert not failed.success
+    # All 4 tables were safely landed to S3 before Spark failed on the first Bronze job!
+    failed_assets = materializations(failed)
+    assert set(failed_assets) == {("landing", table) for table in TABLES}
+
+    # Now Spark comes back up: banking_load_from_landing resumes from S3 Landing with 0 PG queries!
+    fake_spark.bronze_failed = False
+    fake_spark.calls.clear()
+    resume = defs.resolve_job_def("banking_load_from_landing")
+    recovered = resume.execute_in_process(run_config=RUN_CONFIG)
+
+    assert recovered.success
+    assert [script for script, _ in fake_spark.calls] == [
+        *BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE, DAILY_GOLD,
+    ]
+    assert not any(script.startswith("extract_landing:") for script, _ in fake_spark.calls)
+
+
+def test_extract_landing_only_job_runs_without_spark(fake_spark):
+    job = defs.resolve_job_def("banking_extract_landing")
+    result = job.execute_in_process(run_config=RUN_CONFIG)
+
+    assert result.success
+    assert [script for script, _ in fake_spark.calls] == LANDING_CALLS
+    assert set(materializations(result)) == {("landing", table) for table in TABLES}
 
 
 def test_failed_quality_blocks_gold_and_rebuild_reuses_bronze(fake_spark):
@@ -240,8 +303,8 @@ def test_complete_batch_only_builds_gold_marts_after_daily_gold(fake_spark):
 
     assert result.success
     scripts = [script for script, _ in fake_spark.calls]
-    assert scripts[:7] == [*BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE, DAILY_GOLD]
-    assert set(scripts[7:]) == {ROLLUPS, TOP_TRANSACTIONS, PUBLISH_CLICKHOUSE}
+    assert scripts[:11] == [*LANDING_CALLS, *BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE, DAILY_GOLD]
+    assert set(scripts[11:]) == {ROLLUPS, TOP_TRANSACTIONS, PUBLISH_CLICKHOUSE}
     assets = materializations(result)
     assert {key[-1] for key in assets if key[0] == "gold"} == {
         DAILY_KEY[-1], *ROLLUP_TABLES, "monthly_top_transactions",
@@ -256,7 +319,9 @@ def test_complete_batch_only_builds_gold_marts_after_daily_gold(fake_spark):
     failed = job.execute_in_process(run_config=RUN_CONFIG, raise_on_error=False)
 
     assert not failed.success
-    assert [script for script, _ in fake_spark.calls] == [*BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE]
+    assert [script for script, _ in fake_spark.calls] == [
+        *LANDING_CALLS, *BRONZE_SCRIPTS, SILVER_LOADER, SILVER_GATE,
+    ]
     assert all(key[0] not in ("gold", "serving") for key in materializations(failed))
 
 

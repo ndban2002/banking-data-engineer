@@ -13,9 +13,41 @@ docker compose up --build -d
 docker compose ps -a
 ```
 
-`create-warehouse` và `create-clickhouse-bucket` là các job khởi tạo bucket một lần: kết thúc với mã `0` là bình thường. MinIO Lakehouse console ở <http://localhost:9001>, ClickHouse S3 console riêng ở <http://localhost:9003>, Spark master UI ở <http://localhost:8080>, worker UI ở <http://localhost:8081>, ClickHouse HTTP ở <http://localhost:8123>, Grafana dashboard ở <http://localhost:3001>.
+`create-warehouse` và `create-clickhouse-bucket` là các job khởi tạo bucket một lần (`warehouse` cho Iceberg Parquet, `landing` cho vùng đệm Raw S3 Landing, và `clickhouse-serving` cho ClickHouse): kết thúc với mã `0` là bình thường. MinIO Lakehouse console ở <http://localhost:9001>, ClickHouse S3 console riêng ở <http://localhost:9003>, Spark master UI ở <http://localhost:8080>, worker UI ở <http://localhost:8081>, ClickHouse HTTP ở <http://localhost:8123>, Grafana dashboard ở <http://localhost:3001>.
 
 Các file trong `jobs/` được bind mount vào container. Sửa Python job không cần build image lại. Khi sửa Dockerfile hoặc template Spark đã được `COPY` vào image, chạy lại `docker compose up --build -d`.
+
+## Raw S3 Landing (Tách bước Extract khỏi Spark & Iceberg Bronze)
+
+Để tránh mất dữ liệu hoặc phải quét lại OLTP PostgreSQL khi Spark hay Iceberg Catalog gặp sự cố giữa chừng (mô hình EL tách rời tương tự Airbyte), pipeline hỗ trợ trích xuất qua vùng đệm bất biến `s3://landing/<landing_prefix>/<table>/`:
+
+1. **Bước Extract độc lập ([landing_extractor.py](jobs/landing_extractor.py)):** Chạy trực tiếp bằng Python (`psycopg` + `pyarrow` + `boto3`), hoàn toàn không cần Spark hay JVM. Job đọc full hoặc incremental (`updated_at >= watermark - overlap_minutes`) từ PostgreSQL, ghi theo thứ tự nguyên tử:
+   - Upload `batches/dt=YYYY-MM-DD/<ts>_<batch_id>/data.parquet` (schema rõ kiểu: `int64` VND, `bool`, `timestamp[us, tz=UTC]`, kể cả batch 0 dòng).
+   - Upload `batches/dt=YYYY-MM-DD/<ts>_<batch_id>/_manifest.json` (chỉ tạo sau khi file Parquet đã bền vững trên S3, kèm `data_sha256`, `row_count`, `observed_at`, `watermark`).
+   - Cập nhật `_state.json` tăng đơn điệu sau khi cả Parquet và manifest đã hoàn tất.
+
+```bash
+# Chạy từ thư mục gốc repo bằng môi trường Python của orchestrator (kể cả khi Spark đang tắt)
+batch/orchestrator/.venv/bin/python batch/infra/jobs/landing_extractor.py \
+  --table all --mode incremental --overlap-minutes 5 \
+  --landing-bucket landing --landing-prefix landing_m4
+```
+
+2. **Bước Spark Bronze nạp từ S3 Landing (`--source-type landing`):** Các job `load_<table>_bronze.py` đọc danh sách `_manifest.json` trên `s3a://landing/<landing_prefix>/<table>/` qua Hadoop S3A, đối chiếu với `lakehouse.<bronze_ns>._ingestion_batches` và chỉ nạp theo thứ tự thời gian các `batch_id` chưa được chấp nhận (không cần biến môi trường hay kết nối tới PostgreSQL). Nếu chạy lại khi không có file mới trên Landing, job trả về `status = "no_new_batches"` và không tạo dòng trùng:
+
+```bash
+(
+for table in customers merchants accounts transactions; do
+  docker compose exec -T spark-master /opt/spark/bin/spark-submit \
+    --master spark://spark-master:7077 \
+    "/opt/spark/work-dir/jobs/load_${table}_bronze.py" \
+    --source-type landing --landing-bucket landing --landing-prefix landing_m4 \
+    --namespace bronze_m4 || exit 1
+done
+)
+```
+
+Chế độ đọc JDBC trực tiếp (`--source-type jdbc`, mặc định CLI cũ) vẫn được giữ nguyên để tương thích ngược khi chạy lẻ.
 
 ## Kiểm tra Iceberg đọc/ghi
 

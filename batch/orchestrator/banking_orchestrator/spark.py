@@ -2,6 +2,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -13,6 +14,7 @@ REPORT_PREFIX = "BANKING_SPARK_REPORT="
 # Opt-in only: stderr can contain environment details, so it stays discarded by default.
 ERROR_DETAILS_ENV = "BANKING_SPARK_ERROR_DETAILS"
 EXCEPTION_LINE = re.compile(r"^\s*(?:[\w.]+\.)?\w*(?:Error|Exception)\b.*$")
+BUCKET_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 
 
 def exception_lines(stderr: str, limit: int = 5) -> list[str]:
@@ -49,6 +51,7 @@ class SparkJobs(dg.ConfigurableResource):
     namespace_suffix: str = "m4"
     load_mode: Literal["full", "incremental"] = "full"
     overlap_minutes: int = Field(default=5, ge=0, le=525600)
+    landing_bucket: str = "landing"
     clickhouse_database: Optional[str] = None
     clickhouse_storage_policy: str = "s3_cached"
     compose_directory: str = str(INFRA_DIRECTORY)
@@ -59,6 +62,13 @@ class SparkJobs(dg.ConfigurableResource):
         if not re.fullmatch(r"[a-z0-9_]{1,55}", suffix):
             raise ValueError("Namespace suffix must be 1–55 lowercase letters, digits, or underscores.")
         return suffix
+
+    @field_validator("landing_bucket")
+    @classmethod
+    def validate_landing_bucket(cls, bucket: str) -> str:
+        if not BUCKET_PATTERN.fullmatch(bucket):
+            raise ValueError("Landing bucket must be a valid S3 bucket name (3–63 lowercase chars, digits, '.', '-').")
+        return bucket
 
     @field_validator("clickhouse_database")
     @classmethod
@@ -83,25 +93,15 @@ class SparkJobs(dg.ConfigurableResource):
     def table(self, layer: str, table: str) -> str:
         return f"lakehouse.{self.namespace(layer)}.{table}"
 
-    def submit(self, context, script: str, *args: str, allow_quality_failure: bool = False) -> dict:
-        command = [
-            "docker", "compose", "exec", "-T", "spark-master",
-            "/opt/spark/bin/spark-submit", "--master", "spark://spark-master:7077",
-            f"/opt/spark/work-dir/jobs/{script}", *args, "--orchestration-report",
-        ]
-        context.log.info(f"Running {script} in dataset {self.namespace_suffix}.")
-        show_errors = os.environ.get(ERROR_DETAILS_ENV) == "1"
-        try:
-            completed = subprocess.run(
-                command, cwd=self.compose_directory, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE if show_errors else subprocess.DEVNULL,
-                encoding="utf-8", errors="replace", check=False,
-            )
-        except OSError:
-            raise dg.Failure(
-                f"Could not start Docker Compose for {script}. Check Docker and the Compose directory."
-            ) from None
-
+    def _parse_process_report(
+        self,
+        completed: subprocess.CompletedProcess,
+        script: str,
+        *,
+        allow_quality_failure: bool = False,
+        show_errors: bool = False,
+        failure_hint: str,
+    ) -> dict:
         lines = [line.removeprefix(REPORT_PREFIX) for line in completed.stdout.splitlines()
                  if line.startswith(REPORT_PREFIX)]
         try:
@@ -126,7 +126,79 @@ class SparkJobs(dg.ConfigurableResource):
         metadata = {"exit_code": status, "namespace_suffix": self.namespace_suffix}
         if show_errors and completed.stderr:
             metadata["error_lines"] = dg.MetadataValue.json(exception_lines(completed.stderr))
-        raise dg.Failure(
-            f"{script} {cause}. Check the Spark application and Docker Compose service status.",
-            metadata=metadata,
+        raise dg.Failure(f"{script} {cause}. {failure_hint}", metadata=metadata)
+
+    def extract_landing(
+        self,
+        context,
+        table: str,
+        *,
+        mode: str,
+        overlap_minutes: Optional[int] = None,
+    ) -> dict:
+        """Run independent Python EL extraction to Raw S3 Landing without Spark or Docker."""
+        script = "landing_extractor.py"
+        script_path = Path(self.compose_directory) / "jobs" / script
+        effective_overlap = self.overlap_minutes if overlap_minutes is None else overlap_minutes
+        command = [
+            sys.executable,
+            str(script_path),
+            "--table", table,
+            "--mode", mode,
+            "--overlap-minutes", str(effective_overlap),
+            "--landing-bucket", self.landing_bucket,
+            "--landing-prefix", self.namespace("landing"),
+            "--orchestration-report",
+        ]
+        context.log.info(
+            f"Extracting PostgreSQL {table} to s3://{self.landing_bucket}/{self.namespace('landing')}."
+        )
+        show_errors = os.environ.get(ERROR_DETAILS_ENV) == "1"
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=self.compose_directory,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if show_errors else subprocess.DEVNULL,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except OSError:
+            raise dg.Failure(
+                f"Could not launch Python extractor {script}. Check the Python environment and jobs directory."
+            ) from None
+
+        return self._parse_process_report(
+            completed,
+            script,
+            show_errors=show_errors,
+            failure_hint="Check PostgreSQL connectivity, MinIO S3 availability, and batch/infra/.env.",
+        )
+
+    def submit(self, context, script: str, *args: str, allow_quality_failure: bool = False) -> dict:
+        command = [
+            "docker", "compose", "exec", "-T", "spark-master",
+            "/opt/spark/bin/spark-submit", "--master", "spark://spark-master:7077",
+            f"/opt/spark/work-dir/jobs/{script}", *args, "--orchestration-report",
+        ]
+        context.log.info(f"Running {script} in dataset {self.namespace_suffix}.")
+        show_errors = os.environ.get(ERROR_DETAILS_ENV) == "1"
+        try:
+            completed = subprocess.run(
+                command, cwd=self.compose_directory, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if show_errors else subprocess.DEVNULL,
+                encoding="utf-8", errors="replace", check=False,
+            )
+        except OSError:
+            raise dg.Failure(
+                f"Could not start Docker Compose for {script}. Check Docker and the Compose directory."
+            ) from None
+
+        return self._parse_process_report(
+            completed,
+            script,
+            allow_quality_failure=allow_quality_failure,
+            show_errors=show_errors,
+            failure_hint="Check the Spark application and Docker Compose service status.",
         )

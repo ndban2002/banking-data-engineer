@@ -8,6 +8,7 @@ from .spark import SparkJobs, silver_batches, snapshot_id, snapshot_map
 
 BRONZE_TABLES = ("customers", "merchants", "accounts", "transactions")
 SILVER_TABLES = ("dim_customers", "dim_merchants", "dim_accounts", "fact_transactions")
+LANDING_ASSETS = [dg.AssetKey(["landing", table]) for table in BRONZE_TABLES]
 BRONZE_ASSETS = [dg.AssetKey(["bronze", table]) for table in BRONZE_TABLES]
 SILVER_ASSETS = [dg.AssetKey(["silver", table]) for table in SILVER_TABLES]
 DAILY_MERCHANT = dg.AssetKey(["gold", "daily_merchant_performance"])
@@ -24,21 +25,62 @@ DAILY_PARTITIONS = dg.DailyPartitionsDefinition(
 
 
 @dg.multi_asset(
-    specs=[dg.AssetSpec(key, group_name="bronze", kinds={"spark", "iceberg"}) for key in BRONZE_ASSETS],
-    description="Load four PostgreSQL tables sequentially through the shared Bronze manifest.",
+    specs=[
+        dg.AssetSpec(key, group_name="landing", kinds={"python", "postgres", "s3"})
+        for key in LANDING_ASSETS
+    ],
+    can_subset=True,
+    description="Extract PostgreSQL tables directly to Raw S3 Landing as immutable Parquet + manifest without Spark.",
 )
-def load_bronze(context: dg.AssetExecutionContext, spark: SparkJobs):
-    for key in BRONZE_ASSETS:
+def extract_landing(context: dg.AssetExecutionContext, spark: SparkJobs):
+    selected = set(context.selected_asset_keys)
+    for key in LANDING_ASSETS:
+        if key not in selected:
+            continue
         table = key.path[-1]
         mode = "full" if table in ("customers", "merchants") else spark.load_mode
+        report = spark.extract_landing(
+            context, table, mode=mode, overlap_minutes=spark.overlap_minutes,
+        )
+        yield dg.MaterializeResult(asset_key=key, metadata={
+            "s3_data_uri": f"s3://{report['bucket']}/{report['data_key']}",
+            "s3_manifest_uri": f"s3://{report['bucket']}/{report['manifest_key']}",
+            "batch_id": report["batch_id"],
+            "mode": report["mode"],
+            "row_count": report["row_count"],
+            "watermark": report["watermark"],
+            "data_sha256": report["data_sha256"],
+        })
+
+
+@dg.multi_asset(
+    specs=[
+        dg.AssetSpec(bronze, deps=[landing], group_name="bronze", kinds={"spark", "s3", "iceberg"})
+        for landing, bronze in zip(LANDING_ASSETS, BRONZE_ASSETS, strict=True)
+    ],
+    can_subset=True,
+    description="Consume unloaded Raw S3 Landing batches into Iceberg Bronze without querying PostgreSQL.",
+)
+def load_bronze(context: dg.AssetExecutionContext, spark: SparkJobs):
+    selected = set(context.selected_asset_keys)
+    for key in BRONZE_ASSETS:
+        if key not in selected:
+            continue
+        table = key.path[-1]
         report = spark.submit(
-            context, f"load_{table}_bronze.py", "--namespace", spark.namespace("bronze"),
-            "--mode", mode, "--overlap-minutes", str(spark.overlap_minutes),
+            context,
+            f"load_{table}_bronze.py",
+            "--source-type", "landing",
+            "--landing-bucket", spark.landing_bucket,
+            "--landing-prefix", spark.namespace("landing"),
+            "--namespace", spark.namespace("bronze"),
         )
         yield dg.MaterializeResult(asset_key=key, metadata={
             "table": spark.table("bronze", table),
+            "status": report.get("status", "loaded"),
+            "batches_loaded": report.get("batches_loaded", 1),
             "batch_id": report["batch_id"],
-            "mode": mode,
+            "mode": report["mode"],
             "row_count": report["row_count"],
             "snapshot_id": snapshot_id(report["snapshot_id"]),
             "watermark": report["watermark"],
@@ -241,9 +283,20 @@ def serving_daily_merchant_performance(context: dg.AssetExecutionContext, spark:
     return dg.MaterializeResult(metadata=serving_metadata(report))
 
 
+banking_extract_landing = dg.define_asset_job(
+    "banking_extract_landing",
+    selection=dg.AssetSelection.assets(extract_landing),
+    description="Extract PostgreSQL tables directly to Raw S3 Landing without Spark or Iceberg.",
+)
+banking_load_from_landing = dg.define_asset_job(
+    "banking_load_from_landing",
+    selection=dg.AssetSelection.assets(load_bronze, load_silver, daily_merchant_performance),
+    description="Resume from Raw S3 Landing into Bronze, Silver, quality gate, and daily Gold without touching PostgreSQL.",
+)
 banking_daily = dg.define_asset_job(
-    "banking_daily", selection=dg.AssetSelection.assets(load_bronze, load_silver, daily_merchant_performance),
-    description="Read PostgreSQL, load Bronze and Silver, then validate Silver and publish daily Gold.",
+    "banking_daily",
+    selection=dg.AssetSelection.assets(extract_landing, load_bronze, load_silver, daily_merchant_performance),
+    description="Extract PostgreSQL to S3 Landing, load Bronze and Silver, validate Silver, and publish daily Gold.",
 )
 banking_rebuild = dg.define_asset_job(
     "banking_rebuild", selection=dg.AssetSelection.assets(load_silver, daily_merchant_performance),
@@ -268,7 +321,7 @@ banking_publish_serving = dg.define_asset_job(
 )
 banking_batch = dg.define_asset_job(
     "banking_batch", selection=dg.AssetSelection.all(),
-    description="Run PostgreSQL extraction, Silver validation, all four Gold marts and ClickHouse publication.",
+    description="Run S3 Landing extraction, Bronze/Silver load, quality gate, all four Gold marts, and ClickHouse publication.",
 )
 banking_schedule = dg.ScheduleDefinition(
     name="banking_batch_daily", job=banking_batch, cron_schedule="0 2 * * *",
@@ -276,16 +329,18 @@ banking_schedule = dg.ScheduleDefinition(
 )
 
 defs = dg.Definitions(
-    assets=[load_bronze, load_silver, daily_merchant_performance, gold_rollups,
-            monthly_top_transactions, serving_daily_merchant_performance],
+    assets=[extract_landing, load_bronze, load_silver, daily_merchant_performance,
+            gold_rollups, monthly_top_transactions, serving_daily_merchant_performance],
     asset_checks=[silver_quality],
-    jobs=[banking_daily, banking_rebuild, banking_refresh_gold, banking_gold_marts,
+    jobs=[banking_extract_landing, banking_load_from_landing, banking_daily,
+          banking_rebuild, banking_refresh_gold, banking_gold_marts,
           banking_gold_backfill, banking_publish_serving, banking_batch],
     schedules=[banking_schedule],
     resources={"spark": SparkJobs(
         namespace_suffix=os.environ.get("BANKING_NAMESPACE_SUFFIX", "m4"),
         load_mode=os.environ.get("BANKING_LOAD_MODE", "full"),
         overlap_minutes=int(os.environ.get("BANKING_OVERLAP_MINUTES", "5")),
+        landing_bucket=os.environ.get("BANKING_LANDING_BUCKET", "landing"),
         clickhouse_database=os.environ.get("BANKING_CLICKHOUSE_DATABASE") or None,
         clickhouse_storage_policy=os.environ.get("BANKING_CLICKHOUSE_STORAGE_POLICY", "s3_cached"),
     )},

@@ -11,9 +11,12 @@ spark.sql.catalog.lakehouse.s3.path-style-access true
 spark.sql.catalog.lakehouse.client.region     us-east-1
 spark.sql.catalog.lakehouse.s3.access-key-id  ${MINIO_ROOT_USER}
 spark.sql.catalog.lakehouse.s3.secret-access-key ${MINIO_ROOT_PASSWORD}
+spark.hadoop.fs.s3a.impl                      org.apache.hadoop.fs.s3a.S3AFileSystem
+spark.hadoop.fs.s3a.aws.credentials.provider  org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider
 spark.hadoop.fs.s3a.access.key                ${MINIO_ROOT_USER}
 spark.hadoop.fs.s3a.secret.key                ${MINIO_ROOT_PASSWORD}
 spark.hadoop.fs.s3a.endpoint                  http://minio:9000
 spark.hadoop.fs.s3a.path.style.access         true
+spark.hadoop.fs.s3a.connection.ssl.enabled    false
 spark.sql.session.timeZone                    UTC
 spark.eventLog.enabled                        false

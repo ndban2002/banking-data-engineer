@@ -32,20 +32,23 @@ File cấu hình Dagster cho phép một run hoạt động tại một thời �
 
 | Bước | Asset và kết quả hiển thị trong UI |
 | --- | --- |
-| Bronze | Bốn asset đại diện bốn bảng. Một step gọi Spark theo thứ tự customers, merchants, accounts, transactions vì các job dùng chung manifest và watermark. Mỗi bảng có batch ID, số dòng nạp, snapshot Iceberg và watermark nếu có. |
+| Landing (S3) | Bốn asset `landing/{customers,merchants,accounts,transactions}` chạy bộ trích xuất Python độc lập (`landing_extractor.py`), kéo dữ liệu từ PostgreSQL ghi thẳng Parquet bất biến + `_manifest.json` + `_state.json` lên `s3://landing/landing_<hậu tố>/...` mà không phụ thuộc vào Spark. Metadata hiển thị `s3_data_uri`, `s3_manifest_uri`, `batch_id`, `row_count`, `watermark` và `data_sha256`. |
+| Bronze | Bốn asset `bronze/*` phụ thuộc trực tiếp vào `landing/*`. Spark đọc các batch chưa xử lý từ `s3a://landing/...` theo thứ tự thời gian nạp vào Iceberg Bronze (không kết nối lại PostgreSQL). Chạy lại khi không có batch mới trên Landing là idempotent (`status = no_new_batches`). |
 | Silver | Mỗi asset đọc bảng Bronze tương ứng qua manifest đã chấp nhận. Một step Spark ghi bốn bảng `dim_customers`, `dim_merchants`, `dim_accounts`, `fact_transactions` qua checkpoint dùng chung. Mỗi asset có snapshot, số dòng xử lý và các batch liên quan. |
 | Silver quality | Blocking check `silver_quality` trên `fact_transactions` đọc cả bốn bảng. Check hiển thị snapshot đã đọc, số vi phạm của 16 kiểm tra nghiệp vụ, số dòng quarantine và số tham chiếu batch chưa có checkpoint. |
 | Gold | `daily_merchant_performance` tính theo merchant × ngày Việt Nam. Khi có check trong cùng run, Dagster chuyển chính xác các snapshot đã duyệt cho Spark. Spark kiểm tra đầu vào, đối soát số đếm và tiền, rồi ghi `_materializations`. UI hiển thị snapshot đầu vào, đầu ra, số dòng và đối soát VND. |
 | Gold tổng hợp | `daily_platform_performance` và `monthly_merchant_performance` đọc snapshot daily Gold đã hoàn thành trong ledger. `monthly_top_transactions` lấy snapshot Silver accounts và transactions từ cùng bản ghi daily Gold. |
 | Serving (ClickHouse) | `serving / daily_merchant_performance` đọc snapshot daily Gold đã hoàn thành trong ledger, nạp và kiểm tra bảng staging, lưu manifest UUID rồi `EXCHANGE TABLES` sang bảng live trong ClickHouse. Metadata hiển thị `status`, `publish_id`, `source_snapshot_id`, `live_uuid`, `row_count` và `totals`. |
 
-- `banking_daily` chạy từ PostgreSQL qua Bronze, Silver, quality và daily Gold. Full load tạo lần quan sát mới trong Bronze.
+- `banking_extract_landing` chỉ chạy bước trích xuất Python từ PostgreSQL xuống `s3://landing` (chạy được ngay cả khi Spark/Iceberg đang dừng).
+- `banking_load_from_landing` khôi phục và chạy tiếp từ các file đã nằm sẵn trên `s3://landing` qua Bronze, Silver, quality và daily Gold mà **không truy vấn lại PostgreSQL** (dùng khi Spark gặp sự cố ở bước trước).
+- `banking_daily` chạy từ PostgreSQL → `landing/*` → `bronze/*` → `silver/*`, quality và daily Gold.
 - `banking_rebuild` tiếp tục từ Bronze đã lưu. Dùng khi cần chạy lại Silver và daily Gold với manifest hiện có. Silver bỏ qua batch đã checkpoint nếu fingerprint còn khớp.
 - `banking_refresh_gold` chạy lại quality và daily Gold từ Silver hiện có. Dùng sau khi đã sửa lỗi chất lượng và cần đối chiếu với lần chạy trước.
 - `banking_gold_marts` dựng ba mart tổng hợp từ lần daily Gold đã hoàn thành mới nhất.
 - `banking_gold_backfill` chỉ chứa daily Gold, dùng để backfill các partition ngày.
 - `banking_publish_serving` đẩy snapshot daily Gold đã hoàn thành mới nhất từ Iceberg sang bảng native ClickHouse.
-- `banking_batch` chạy toàn bộ graph (từ Bronze đến 4 mart Gold và publish ClickHouse). Schedule `banking_batch_daily` đặt lúc **02:00 giờ Việt Nam**, ở trạng thái tắt khi cài đặt. Có thể bật trong **Automation → Schedules** khi nguồn và tunnel sẵn sàng cho chạy định kỳ.
+- `banking_batch` chạy toàn bộ 17 assets (từ `landing/*` qua Bronze, Silver, 4 mart Gold đến publish ClickHouse). Schedule `banking_batch_daily` đặt lúc **02:00 giờ Việt Nam**, ở trạng thái tắt khi cài đặt. Có thể bật trong **Automation → Schedules** khi nguồn và tunnel sẵn sàng cho chạy định kỳ.
 
 Trong **Runs**, chọn step để xem batch, snapshot và lý do lỗi. Khi quality fail, mở check `silver_quality` để xem số vi phạm. Sau khi sửa fixture hoặc phục hồi snapshot hợp lệ, dùng **Re-execute → From Failure** để chạy lại check và các bước sau đó. Khi có quarantine, đối chiếu `_quarantine`, `_processed_batches` và `_ingestion_batches` theo batch ID trước khi quyết định sửa hoặc dựng lại Silver. Với lỗi hạ tầng, Dagster hiển thị tên job và mã thoát. Dùng [README Spark](../infra/README.md) để kiểm tra Docker, trạng thái nguồn và Spark application.
 

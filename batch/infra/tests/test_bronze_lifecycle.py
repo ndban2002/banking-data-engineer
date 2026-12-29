@@ -312,3 +312,82 @@ def test_main_stops_spark_when_load_fails(monkeypatch, scenario):
     with pytest.raises(RuntimeError, match="injected load failure"):
         loader.main("accounts", ["--mode", "full"])
     assert scenario.events[-1] == "stop"
+
+
+def test_landing_loader_consumes_pending_batches_in_order_and_skips_accepted(monkeypatch, scenario):
+    source_key = scenario.settings.source_key("accounts")
+    m1 = {
+        "batch_id": "batch-1",
+        "source_key": source_key,
+        "source_table": "accounts",
+        "mode": "full",
+        "row_count": 2,
+        "observed_at": "2026-11-01T10:00:00.000000+00:00",
+        "watermark": "2026-11-01T12:00:00.000000+00:00",
+        "bucket": "landing",
+        "data_key": "landing_test/accounts/batches/dt=2026-11-01/b1/data.parquet",
+    }
+    m2 = {
+        "batch_id": "batch-2",
+        "source_key": source_key,
+        "source_table": "accounts",
+        "mode": "incremental",
+        "row_count": 2,
+        "observed_at": "2026-11-01T11:00:00.000000+00:00",
+        "watermark": "2026-11-01T12:00:00.000000+00:00",
+        "bucket": "landing",
+        "data_key": "landing_test/accounts/batches/dt=2026-11-01/b2/data.parquet",
+    }
+    # Deliberately return out-of-order to verify chronological ordering by observed_at
+    monkeypatch.setattr(loader, "list_landing_manifests", lambda *_: [m2, m1])
+    monkeypatch.setattr(loader, "read_landing_parquet", lambda *_: scenario.source)
+    monkeypatch.setattr(loader, "validate_target_source_key", lambda *_: scenario.events.append("validate_key"))
+    monkeypatch.setattr(loader, "add_ingestion_metadata_for_schema", lambda *_: scenario.source)
+    monkeypatch.setattr(loader, "read_accepted_batches", lambda *_: {
+        "batch-1": {"source_key": source_key, "row_count": 2, "snapshot_id": 100},
+    })
+
+    result = loader.load_table_from_landing(
+        scenario.spark,
+        loader.TABLES["accounts"],
+        landing_bucket="landing",
+        landing_prefix="landing_test",
+        namespace="bronze_test",
+    )
+    assert result["status"] == "loaded"
+    assert result["batches_loaded"] == 1
+    assert result["loaded_batch_ids"] == ["batch-2"]
+    assert len(scenario.manifests) == 1
+    assert scenario.manifests[0]["batch_id"] == "batch-2"
+
+    # Second run when all batches are accepted returns idempotently without appending
+    scenario.events.clear()
+    scenario.manifests.clear()
+    monkeypatch.setattr(loader, "read_accepted_batches", lambda *_: {
+        "batch-1": {"source_key": source_key, "row_count": 2, "snapshot_id": 100},
+        "batch-2": {"source_key": source_key, "row_count": 2, "snapshot_id": 123},
+    })
+    idempotent = loader.load_table_from_landing(
+        scenario.spark,
+        loader.TABLES["accounts"],
+        landing_bucket="landing",
+        landing_prefix="landing_test",
+        namespace="bronze_test",
+    )
+    assert idempotent["status"] == "no_new_batches"
+    assert idempotent["batches_loaded"] == 0
+    assert "append" not in scenario.events
+    assert scenario.manifests == []
+
+
+def test_landing_loader_requires_no_postgres_env_in_main(monkeypatch, scenario):
+    builder = SimpleNamespace()
+    builder.appName = lambda *_: builder
+    builder.getOrCreate = lambda: scenario.spark
+    sys.modules["pyspark.sql"].SparkSession = SimpleNamespace(builder=builder)
+    scenario.spark.stop = lambda: scenario.events.append("stop")
+    for name in ("HOST", "PORT", "DATABASE", "SCHEMA", "USER", "PASSWORD"):
+        monkeypatch.delenv(f"SOURCE_PG_{name}", raising=False)
+    monkeypatch.setattr(loader, "load_table_from_landing", lambda *_, **__: {"status": "loaded", "batch_id": "b1"})
+    loader.main("accounts", ["--source-type", "landing", "--landing-prefix", "landing_test"])
+    assert scenario.events[-1] == "stop"

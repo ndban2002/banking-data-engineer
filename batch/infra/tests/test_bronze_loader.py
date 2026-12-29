@@ -48,10 +48,25 @@ def test_mutable_tables_support_initial_and_incremental_load(table):
 @pytest.mark.parametrize("arguments", [
     ["--mode", "unknown"], ["--overlap-minutes", "-1"],
     ["--namespace", "bronze;DROP TABLE accounts"], ["--namespace", "bronze.other"],
+    ["--source-type", "landing", "--landing-bucket", "BAD_BUCKET!"],
+    ["--source-type", "landing", "--landing-prefix", "bad;prefix"],
 ])
 def test_invalid_options_fail_before_spark_starts(arguments):
     with pytest.raises(SystemExit):
         parse_args("accounts", arguments)
+
+
+def test_landing_source_type_accepts_bucket_and_prefix():
+    options = parse_args("transactions", [
+        "--source-type", "landing",
+        "--landing-bucket", "landing-bucket-01",
+        "--landing-prefix", "landing_m4",
+        "--namespace", "bronze_m4",
+    ])
+    assert options.source_type == "landing"
+    assert options.landing_bucket == "landing-bucket-01"
+    assert options.landing_prefix == "landing_m4"
+    assert options.namespace == "bronze_m4"
 
 
 def test_checkpoint_key_is_scoped_to_system_database_schema_and_table():
